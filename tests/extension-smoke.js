@@ -78,8 +78,28 @@ const originalFetch = global.fetch;
 let editStepBody;
 let planBody;
 let documentBody;
+let moduleBody;
+let recordBody;
+let togetherBody;
+let crystalBallBody;
+let numbersBody;
 global.fetch = async (url, options) => {
     const route = new URL(url).pathname;
+    if (route === '/v1/crystal-ball/parts') {
+        numbersBody = JSON.parse(options.body);
+    }
+    if (route === '/v1/parts/ordered-together') {
+        togetherBody = JSON.parse(options.body);
+    }
+    if (route === '/v1/crystal-ball/show-parts') {
+        crystalBallBody = JSON.parse(options.body);
+    }
+    if (route === '/v1/modules/open') {
+        moduleBody = JSON.parse(options.body);
+    }
+    if (route === '/v1/records/open') {
+        recordBody = JSON.parse(options.body);
+    }
     if (route === '/v1/parts/edit-step') {
         editStepBody = JSON.parse(options.body);
     }
@@ -96,9 +116,21 @@ global.fetch = async (url, options) => {
             database_name: 'training.sqlite3',
             capabilities: [
                 'jobs.query', 'parts.operations', 'parts.open', 'parts.edit_step', 'material_plans.add_lines',
-                'contacts.query', 'documents.show'
+                'contacts.query', 'documents.show', 'modules.open', 'records.open',
+                'parts.ordered_together', 'crystal_ball.show_parts', 'crystal_ball.parts'
             ]
         }
+        : route === '/v1/crystal-ball/parts'
+            ? { year: 2026, parts: [{ part_number: 'PART-A', stock: 9, stock_checked: '2026-11-30', short: 53 }],
+                not_found: [] }
+        : route === '/v1/parts/ordered-together'
+            ? { groups: [{ customer: 'Fictional Customer', parts: [{ part_number: 'PART-A', revision: 'B' }], times: 3 }] }
+        : route === '/v1/crystal-ball/show-parts'
+            ? { opened: true, requested: 2, found: 1 }
+        : route === '/v1/modules/open'
+            ? { module: 'material_planner', label: 'Material Planner', opened: true }
+        : route === '/v1/records/open'
+            ? { kind: 'job', module: 'Job Builder', number: '9001', line_number: 2, opened: true }
         : route === '/v1/contacts/query'
             ? { companies: [{ company: 'Fictional Customer', email: 'buyer@example.com', contacts: [] }], total: 1 }
             : route === '/v1/documents/show'
@@ -177,6 +209,46 @@ const smokePromise = (async () => {
     assert.match(openTool.prepareInvocation({ input: partBuild }).confirmationMessages.message.value, /PART-A/);
     const openResult = await openTool.invoke({ input: partBuild }, token);
     assert.strictEqual(JSON.parse(openResult.content[0].value).opened, true);
+    const moduleTool = tools.open_open_erp_module;
+    assert.match(moduleTool.prepareInvocation({ input: { module: 'material_planner' } })
+        .confirmationMessages.message.value, /training\.sqlite3 to Material Planner/);
+    const moduleResult = await moduleTool.invoke({ input: { module: 'material_planner' } }, token);
+    assert.strictEqual(JSON.parse(moduleResult.content[0].value).opened, true);
+    assert.deepStrictEqual(moduleBody, { module: 'material_planner' });
+    const recordTool = tools.open_open_erp_record;
+    const recordInput = { kind: 'job', number: '9001', release_number: 2, revision: '' };
+    assert.match(recordTool.prepareInvocation({ input: recordInput }).confirmationMessages.message.value,
+        /open PO 9001 \(release 2, revision \(blank\)\) in Job Builder/);
+    const recordResult = await recordTool.invoke({ input: recordInput }, token);
+    assert.strictEqual(JSON.parse(recordResult.content[0].value).opened, true);
+    assert.deepStrictEqual(recordBody, recordInput);
+    const togetherTool = tools.get_open_erp_parts_ordered_together;
+    const togetherInput = { together: 'due_date', min_orders: 4, customer: 'Fictional Customer', limit: null };
+    assert.match(togetherTool.prepareInvocation({ input: togetherInput }).confirmationMessages.message.value,
+        /same due date, at least 4 times in 3 years, customer Fictional Customer/);
+    const togetherResult = await togetherTool.invoke({ input: togetherInput }, token);
+    assert.strictEqual(JSON.parse(togetherResult.content[0].value).groups[0].times, 3);
+    assert.deepStrictEqual(togetherBody, { min_orders: 4, together: 'due_date', customer: 'Fictional Customer' });
+    const crystalTool = tools.show_open_erp_parts_in_crystal_ball;
+    const crystalInput = {
+        parts: [
+            { customer: 'Fictional Customer', part_number: 'PART-A', revision: 'B' },
+            { customer: 'Fictional Customer', part_number: 'PART-B', revision: '' }
+        ],
+        label: 'parts ordered together'
+    };
+    assert.match(crystalTool.prepareInvocation({ input: crystalInput }).confirmationMessages.message.value,
+        /training\.sqlite3 to Crystal Ball, showing only 2 parts \(PART-A, PART-B\)/);
+    const crystalResult = await crystalTool.invoke({ input: crystalInput }, token);
+    assert.strictEqual(JSON.parse(crystalResult.content[0].value).found, 1);
+    assert.deepStrictEqual(crystalBallBody, crystalInput);
+    const numbersTool = tools.get_open_erp_crystal_ball_numbers;
+    const numbersInput = { parts: [{ part_number: 'PART-A', revision: '', customer: 'Fictional Customer' }] };
+    assert.match(numbersTool.prepareInvocation({ input: numbersInput }).confirmationMessages.message.value,
+        /Crystal Ball numbers for PART-A/);
+    const numbersResult = await numbersTool.invoke({ input: numbersInput }, token);
+    assert.strictEqual(JSON.parse(numbersResult.content[0].value).parts[0].stock, 9);
+    assert.deepStrictEqual(numbersBody, numbersInput);
     const editTool = tools.propose_open_erp_step_edit;
     const editInput = {
         ...partBuild,

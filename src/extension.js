@@ -213,6 +213,40 @@ async function disconnectAgentApi(context) {
     }
 }
 
+function describeOpenErpRecord(input) {
+    const builder = { po: 'PO Builder', quote: 'Quote Builder', invoice: 'Invoice Builder', job: 'Job Builder' };
+    const kind = { po: 'PO', quote: 'quote', invoice: 'invoice', job: 'PO' }[input.kind] || input.kind;
+    const details = [
+        input.customer && `customer ${input.customer}`,
+        input.release_number && `release ${input.release_number}`,
+        input.line_number && `line ${input.line_number}`,
+        input.part_number && `part ${input.part_number}`,
+        typeof input.revision === 'string' && `revision ${input.revision || '(blank)'}`
+    ].filter(Boolean);
+    return `${kind} ${input.number}${details.length ? ` (${details.join(', ')})` : ''} ` +
+        `in ${builder[input.kind] || 'its builder'}`;
+}
+
+const openErpModuleLabels = {
+    part_builder: 'Part Builder',
+    quote_builder: 'Quote Builder',
+    po_builder: 'PO Builder',
+    job_traveler: 'Job Builder',
+    inspection_front_end: 'Quality Builder',
+    invoicing: 'Invoice Builder',
+    master_schedule: 'Master Schedule',
+    crystal_ball: 'Crystal Ball',
+    material_planner: 'Material Planner',
+    time_tracker: 'Time Tracker',
+    customer_registry: 'Contact Registry',
+    sales: 'Sales',
+    expense_tracker: 'Expense Tracker',
+    finance: 'Finance',
+    metrology_library: 'Metrology Library',
+    material_certificates: 'Material Certificates',
+    tooling_library: 'Tooling Library'
+};
+
 function registerAgentApiTool(context, {
     name, route, capability, title, invocationMessage, describe, payload, confirmationMessage, timeoutMs = 30000
 }) {
@@ -475,6 +509,111 @@ function activate(context) {
                 part_number: input.part_number,
                 revision: input.revision,
                 customer: input.customer
+            })
+        }),
+        registerAgentApiTool(context, {
+            name: 'open_open_erp_module',
+            route: '/v1/modules/open',
+            capability: 'modules.open',
+            title: 'Open an Open ERP module',
+            invocationMessage: 'Switching Open ERP to the module',
+            timeoutMs: 130000,
+            confirmationMessage: (input, database) =>
+                `Switch ${database} to ${openErpModuleLabels[input.module] || input.module}? ` +
+                'Nothing is changed, and work open in other modules stays as it is.',
+            describe: (input) => `Open ${openErpModuleLabels[input.module] || input.module}`,
+            payload: (input) => ({ module: input.module })
+        }),
+        registerAgentApiTool(context, {
+            name: 'open_open_erp_record',
+            route: '/v1/records/open',
+            capability: 'records.open',
+            title: 'Open an Open ERP record',
+            invocationMessage: 'Opening the record in Open ERP',
+            timeoutMs: 130000,
+            confirmationMessage: (input, database) =>
+                `In ${database}, open ${describeOpenErpRecord(input)}? ` +
+                'Nothing is changed; the builder may ask before discarding unsaved work.',
+            describe: (input) => `Open ${describeOpenErpRecord(input)}`,
+            payload: (input) => {
+                const body = { kind: input.kind, number: input.number };
+                for (const key of ['customer', 'release_number', 'line_number', 'part_number', 'revision']) {
+                    if (input[key] !== undefined && input[key] !== null) {
+                        body[key] = input[key];
+                    }
+                }
+                return body;
+            }
+        }),
+        registerAgentApiTool(context, {
+            name: 'get_open_erp_parts_ordered_together',
+            route: '/v1/parts/ordered-together',
+            capability: 'parts.ordered_together',
+            title: 'Find Open ERP parts ordered together',
+            invocationMessage: 'Finding parts that customers order together',
+            describe: (input) => {
+                const options = { years: 3, min_orders: 3, together: 'po', ...input };
+                return `parts ordered together (${options.together === 'due_date' ? 'same due date' : 'same PO'}, ` +
+                    `at least ${options.min_orders} times in ${options.years} years` +
+                    `${input.customer ? `, customer ${input.customer}` : ''})`;
+            },
+            payload: (input) => {
+                const body = {};
+                for (const key of ['years', 'min_orders', 'together', 'pairs_only', 'customer', 'part_number', 'limit']) {
+                    if (input[key] !== undefined && input[key] !== null) {
+                        body[key] = input[key];
+                    }
+                }
+                return body;
+            }
+        }),
+        registerAgentApiTool(context, {
+            name: 'show_open_erp_parts_in_crystal_ball',
+            route: '/v1/crystal-ball/show-parts',
+            capability: 'crystal_ball.show_parts',
+            title: 'Show parts in Crystal Ball',
+            invocationMessage: 'Showing the parts in Crystal Ball',
+            timeoutMs: 130000,
+            confirmationMessage: (input, database) => {
+                const parts = Array.isArray(input.parts) ? input.parts : [];
+                const names = parts.slice(0, 5).map((part) => part.part_number).join(', ');
+                return `Switch ${database} to Crystal Ball, showing only ${parts.length} part` +
+                    `${parts.length === 1 ? '' : 's'} (${names}${parts.length > 5 ? ', …' : ''})? ` +
+                    'Nothing is changed, and Clear Filter restores the previous view.';
+            },
+            describe: (input) => `Show ${Array.isArray(input.parts) ? input.parts.length : 0} parts in Crystal Ball`,
+            payload: (input) => ({
+                parts: (input.parts || []).map((part) => ({
+                    customer: part.customer,
+                    part_number: part.part_number,
+                    revision: part.revision || ''
+                })),
+                ...(input.label ? { label: input.label } : {})
+            })
+        }),
+        registerAgentApiTool(context, {
+            name: 'get_open_erp_crystal_ball_numbers',
+            route: '/v1/crystal-ball/parts',
+            capability: 'crystal_ball.parts',
+            title: 'Read Crystal Ball numbers',
+            invocationMessage: 'Reading Crystal Ball stock and forecast numbers',
+            describe: (input) => {
+                const parts = Array.isArray(input.parts) ? input.parts : [];
+                const names = parts.slice(0, 5).map((part) => part.part_number).join(', ');
+                return `Crystal Ball numbers for ${names}${parts.length > 5 ? ', …' : ''}` +
+                    `${input.year ? ` (${input.year})` : ''}`;
+            },
+            payload: (input) => ({
+                parts: (input.parts || []).map((part) => {
+                    const body = { part_number: part.part_number };
+                    for (const key of ['revision', 'customer']) {
+                        if (typeof part[key] === 'string') {
+                            body[key] = part[key];
+                        }
+                    }
+                    return body;
+                }),
+                ...(input.year ? { year: input.year } : {})
             })
         }),
         registerAgentApiTool(context, {

@@ -6,6 +6,11 @@ you approve, can navigate Open ERP, propose step edits, add lines to the Materia
 Planner and draft emails in Gmail. He never opens a database for writing himself,
 and he never sends email: you click **Send**.
 
+The [Edgar agent profile](.github/agents/edgar.agent.md) gives him a casual,
+concise voice and guidance for handling uncertainty. Select **Edgar** in
+Copilot Chat with this project open to use it; it does not change existing
+general-agent chats or replace the extension's tools and approval checks.
+
 The `#edgarBusinessData` tool also supports filtered purchase-order lines, sent
 quote follow-ups and part order history. It accepts structured filters, not SQL;
 employee and pay fields and free-text notes are not exposed by this tool.
@@ -23,6 +28,32 @@ If you explicitly ask Edgar to show you a matching build, `#edgarOpenPart`
 navigates the running Open ERP window to that build. Edgar confirms the action
 in chat, and Part Builder retains its existing prompt before discarding unsaved
 changes. This opens the part but does not yet highlight a particular step.
+
+To show where an answer lives, `#edgarOpenModule` switches the running Open ERP
+window to a module, such as Material Planner or Master Schedule, as if you picked
+it in the sidebar. Edgar may offer this after answering; he opens the module but
+not a specific record, so he tells you what to look for there. Work in other
+modules stays on screen, and **Back** returns you. Employee Registry is never
+available, and Open ERP refuses modules you can't use.
+
+`#edgarOpenRecord` goes one step further: it opens a saved PO in PO Builder, a
+quote or invoice in its builder, or a customer PO line in Job Builder. If the
+number matches more than one order or line (for example, several releases of a
+blanket PO), Edgar asks which one you mean. The builder still asks before
+discarding unsaved work, and nothing is changed.
+
+For questions like "show me groups of parts frequently purchased together in the
+last 3 years", `#edgarOrderedTogether` finds groups of a customer's parts that
+appear together on at least three different POs or releases (by line due date;
+ask for "same due date" to include separate POs due the same day, or for a
+higher minimum). `#edgarCrystalBall` then shows those parts in Crystal Ball's
+Projections, using the same filter as Master Schedule's **Show in Crystal
+Ball**; its banner says "From Edgar" and **Clear Filter** restores your view.
+`#edgarCrystalBallNumbers` reads the numbers on those Projections rows (stock and
+when it was counted, yearly quantities, 3-year average, pace and short), so you
+can ask "how many do we have in stock?" without reading them off the screen.
+Prices and revenue aren't included. All three need Crystal Ball permission and
+change nothing.
 
 If you ask Edgar to change an existing build step (its description, Op Type,
 Total Min. or work-center override), `#edgarEditStep` opens that part in Open ERP,
@@ -68,11 +99,13 @@ generate it in Open ERP first.
    and sign in to a Copilot account with an available chat model.
 2. Open this folder in VS Code. Press **F5** to launch the Extension Development
    Host. If VS Code asks how to debug, choose **VS Code Extension Development**.
+   Open this folder in the new window too, if it isn't already open there.
 3. In that new window, run **Edgar: Select Open ERP Example Database** from the
    Command Palette and choose the example SQLite database. Create or open it
    using **Example Database...** in Open ERP's startup database window. Its usual
    location is `Documents\Open ERP Example\Example.sqlite3`.
-4. Open Copilot Chat in agent mode and enable the Edgar tool if needed. Ask:
+4. Open a new Copilot Chat, select **Edgar** in the agent picker, and enable the
+   Edgar tool if needed. Ask:
    `Use #edgarHighestQuantityJob: What outstanding job has the highest quantity?`
    Approve the tool invocation when prompted.
    To find the next PO, ask `Use #edgarNextDuePO: What is the next PO due?`
