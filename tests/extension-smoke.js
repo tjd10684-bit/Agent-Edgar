@@ -12,6 +12,7 @@ if (!database) {
 const commands = {};
 const tools = {};
 let snapshotConfirmation = 'Use Snapshot';
+let pairingWarning = '';
 let inputValues = [];
 const openedUrls = [];
 const state = new Map();
@@ -26,9 +27,13 @@ const vscode = {
     window: {
         showOpenDialog: async () => [{ scheme: 'file', fsPath: database }],
         showInputBox: async () => inputValues.shift(),
-        showWarningMessage: async (message) => message.includes('Edgar will receive')
-            ? 'Pair with Open ERP'
-            : snapshotConfirmation,
+        showWarningMessage: async (message) => {
+            if (message.includes('Edgar will receive')) {
+                pairingWarning = message;
+                return 'Pair with Open ERP';
+            }
+            return snapshotConfirmation;
+        },
         showInformationMessage() {}
     },
     workspace: {
@@ -61,6 +66,7 @@ Module._load = function (request, ...args) {
     return request === 'vscode' ? vscode : originalLoad.call(this, request, ...args);
 };
 require(path.join(__dirname, '..', 'src', 'extension.js')).activate({
+    extensionPath: path.join(__dirname, '..'),
     subscriptions: [],
     globalState: {
         get: (key) => state.get(key),
@@ -80,6 +86,7 @@ let planBody;
 let documentBody;
 let moduleBody;
 let recordBody;
+let timestampsBody;
 let togetherBody;
 let crystalBallBody;
 let numbersBody;
@@ -100,6 +107,9 @@ global.fetch = async (url, options) => {
     if (route === '/v1/records/open') {
         recordBody = JSON.parse(options.body);
     }
+    if (route === '/v1/records/timestamps') {
+        timestampsBody = JSON.parse(options.body);
+    }
     if (route === '/v1/parts/edit-step') {
         editStepBody = JSON.parse(options.body);
     }
@@ -116,7 +126,7 @@ global.fetch = async (url, options) => {
             database_name: 'training.sqlite3',
             capabilities: [
                 'jobs.query', 'parts.operations', 'parts.open', 'parts.edit_step', 'material_plans.add_lines',
-                'contacts.query', 'documents.show', 'modules.open', 'records.open',
+                'contacts.query', 'documents.show', 'modules.open', 'records.open', 'records.timestamps',
                 'parts.ordered_together', 'crystal_ball.show_parts', 'crystal_ball.parts'
             ]
         }
@@ -131,6 +141,8 @@ global.fetch = async (url, options) => {
             ? { module: 'material_planner', label: 'Material Planner', opened: true }
         : route === '/v1/records/open'
             ? { kind: 'job', module: 'Job Builder', number: '9001', line_number: 2, opened: true }
+        : route === '/v1/records/timestamps'
+            ? { records: [{ number: 'Q-7', customer: 'Fictional Customer', record_ref: 'quote-1' }], total: 1 }
         : route === '/v1/contacts/query'
             ? { companies: [{ company: 'Fictional Customer', email: 'buyer@example.com', contacts: [] }], total: 1 }
             : route === '/v1/documents/show'
@@ -194,6 +206,7 @@ const smokePromise = (async () => {
 
     inputValues = ['http://127.0.0.1:49152', 'one-time-code'];
     await commands['edgar.connectOpenErpAgentApi']();
+    assert.match(pairingWarning, /Time Tracker.*employee names and session times/);
     assert.strictEqual(state.get('edgar.agentApiDatabase'), 'training.sqlite3');
     assert.strictEqual(secrets.get('edgar.agentApiToken'), 'paired-token');
     const jobsTool = tools.query_open_erp_jobs;
@@ -222,6 +235,25 @@ const smokePromise = (async () => {
     const recordResult = await recordTool.invoke({ input: recordInput }, token);
     assert.strictEqual(JSON.parse(recordResult.content[0].value).opened, true);
     assert.deepStrictEqual(recordBody, recordInput);
+    const timestampsTool = tools.query_open_erp_record_timestamps;
+    const timestampsInput = { kind: 'quote', timestamp: 'created_at', last_days: 5, revision: '', limit: null };
+    const timestampsConfirmation = timestampsTool.prepareInvocation({ input: timestampsInput })
+        .confirmationMessages.message.value;
+    assert.match(timestampsConfirmation, /training\.sqlite3/);
+    assert.match(timestampsConfirmation, /quote.*created_at.*shared with the chat model/);
+    const timestampsResult = await timestampsTool.invoke({ input: timestampsInput }, token);
+    const quote = JSON.parse(timestampsResult.content[0].value).records[0];
+    assert.deepStrictEqual(timestampsBody, { kind: 'quote', timestamp: 'created_at', last_days: 5, revision: '' });
+    const capabilities = state.get('edgar.agentApiCapabilities');
+    state.set('edgar.agentApiCapabilities', capabilities.filter((capability) => capability !== 'records.timestamps'));
+    await assert.rejects(() => timestampsTool.invoke({ input: timestampsInput }, token), /does not offer this capability/);
+    state.set('edgar.agentApiCapabilities', capabilities);
+    await recordTool.invoke({ input: { kind: 'quote', ...quote } }, token);
+    assert.deepStrictEqual(recordBody, { kind: 'quote', ...quote });
+    const draft = { kind: 'quote', number: '', customer: 'Fictional Customer', record_ref: 'draft-1' };
+    assert.match(recordTool.prepareInvocation({ input: draft }).confirmationMessages.message.value, /quote \(unnumbered\)/);
+    await recordTool.invoke({ input: draft }, token);
+    assert.deepStrictEqual(recordBody, draft);
     const togetherTool = tools.get_open_erp_parts_ordered_together;
     const togetherInput = { together: 'due_date', min_orders: 4, customer: 'Fictional Customer', limit: null };
     assert.match(togetherTool.prepareInvocation({ input: togetherInput }).confirmationMessages.message.value,
@@ -307,6 +339,18 @@ const smokePromise = (async () => {
     await assert.rejects(() => supplierTool.invoke({ input: { supplier: 'Evil', supplier_part: 'X1' } }),
         /https:\/\//);
     assert.strictEqual(openedUrls.length, 1);
+
+    const guideTool = tools.get_open_erp_screen_guide;
+    const guideManifest = require(path.join(__dirname, '..', 'package.json')).contributes.languageModelTools
+        .find((tool) => tool.name === 'get_open_erp_screen_guide');
+    for (const module of guideManifest.inputSchema.properties.module.enum) {
+        const guide = (await guideTool.invoke({ input: { module } })).content[0].value;
+        assert.match(guide, /^# \S/, `${module} guide should start with a title`);
+    }
+    assert.match(guideTool.prepareInvocation({ input: { module: 'po_builder' } }).invocationMessage, /PO Builder/);
+    for (const module of ['employee_registry', '../package', '_template']) {
+        await assert.rejects(() => guideTool.invoke({ input: { module } }), /Employee Registry is not covered/);
+    }
 
     const emailTool = tools.draft_email_in_gmail;
     const emailInput = {

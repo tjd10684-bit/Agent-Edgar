@@ -1,6 +1,7 @@
 # Edgar - Open ERP companion
 
-Edgar is an experimental, separate VS Code extension for Open ERP. He answers
+Edgar is an experimental Open ERP companion, available as a separate VS Code
+extension or a [desktop chat window](#desktop-window-prototype). He answers
 questions about jobs, purchase orders, quotes and Part Builder routings, and, when
 you approve, can navigate Open ERP, propose step edits, add lines to the Material
 Planner and draft emails in Gmail. He never opens a database for writing himself,
@@ -20,6 +21,17 @@ read-only Agent API in a running Open ERP window. It supports due windows,
 work-center, customer, part and status filters, and status counts. It does not
 replace the existing example/snapshot tools.
 
+`#edgarRecordTimestamps` can find, for example, the latest created quote or
+invoices updated in the last five days, as well as timestamps for parts, POs,
+jobs and other supported records. The result distinguishes creation, last update
+and other recorded events; last update is not a full edit history. Dates are
+local to the Open ERP computer, while "last five days" is a rolling 120 hours.
+Each read requires approval and the relevant module permission. Time Tracker
+shows only your sessions unless you are an administrator. Employee Registry and
+inspection workbooks are not searched. Edgar can open an exact saved part, PO,
+quote or invoice from a result; opening a job shows its customer PO line, not
+necessarily that exact job.
+
 The `#edgarPartOperations` tool reads a part's saved Part Builder steps and
 bar/plate stock sizing through the same Agent API, for questions such as "What is
 the cut size for P-10?". Prices and costs are omitted.
@@ -31,10 +43,19 @@ changes. This opens the part but does not yet highlight a particular step.
 
 To show where an answer lives, `#edgarOpenModule` switches the running Open ERP
 window to a module, such as Material Planner or Master Schedule, as if you picked
-it in the sidebar. Edgar may offer this after answering; he opens the module but
+it in the sidebar. After answering a lookup question, Edgar opens the module or
+record for you (you still approve each call) and tells you where the answer is on
+that screen, so you can find it yourself next time. Tell him "just tell me" or
+"I know where that is" and he stops for that kind of question. He opens the module but
 not a specific record, so he tells you what to look for there. Work in other
 modules stays on screen, and **Back** returns you. Employee Registry is never
 available, and Open ERP refuses modules you can't use.
+
+`#edgarScreenGuide` is how Edgar knows the screens. The [guide](guide/) folder
+has one short page per module (plus `open_erp.md` for the main window) covering
+its layout, key columns, buttons, right-click actions and where common answers
+are. Edgar reads one page at a time, only when he needs it. Bold words are exact
+on-screen labels; when Open ERP's screens change, update the page too.
 
 `#edgarOpenRecord` goes one step further: it opens a saved PO in PO Builder, a
 quote or invoice in its builder, or a customer PO line in Job Builder. If the
@@ -167,8 +188,9 @@ To pair with the running Open ERP development window:
 The API reads the already-open SQLite database through Open ERP's schedule and Part Builder
 models. Part-opening requests are handed back to Open ERP's UI thread and use its regular
 navigation/unsaved-changes flow.
-It does not run migrations or expose arbitrary SQL. Query results omit price,
-invoice/payment, employee/pay and comment fields; only `#edgarDocument` returns a
+It does not run migrations or expose arbitrary SQL. Timestamp results omit
+prices, amounts, pay, session notes and file paths; permitted Time Tracker
+results include employee names and session times. Only `#edgarDocument` returns a
 saved PDF's file path. Open ERP checks each module's permission (Master Schedule,
 Job Traveler for component jobs, Part Builder, Material Planner, Contact Registry,
 Quote Builder or Invoicing). The endpoint only listens on
@@ -176,6 +198,48 @@ Quote Builder or Invoicing). The endpoint only listens on
 idle. Open ERP must have prepared Master Schedule's tables through its normal workflow.
 This is not OS-level security: software running as the same Windows user may access
 files and process memory. Query results are sent to the selected chat model.
+
+## Desktop window (prototype)
+
+`desktop\Start Edgar.cmd` opens Edgar in his own window, docked beside Open ERP
+(or just inside its right edge when Open ERP fills the screen). Untick **Dock
+beside Open ERP** to move the window freely. The first run creates
+`desktop\.venv` and installs the GitHub Copilot SDK and the Open ERP Agent SDK
+from `..\..\Open-ERP-Agent-SDK\python`; set `EDGAR_AGENT_SDK` to use another
+path. Python 3.11 or newer is required.
+
+Edgar follows Open ERP's **View > Dark Mode** setting, including changes while
+both windows are running. The launcher installs Open ERP's shared theme library
+from `..\..\Open-ERP-DEV\libs\qms_common` when available; set
+`EDGAR_OPEN_ERP_COMMON` to use another path. Without that library, the desktop
+window uses Tk's default appearance.
+
+With an Open ERP development version that includes the assistant launcher:
+
+1. Choose **Database > Assistant Program...** and select this repository's
+   `desktop\Start Edgar.cmd`. Open ERP remembers the program on this computer.
+2. Choose **Database > Start Assistant**. Review the Agent API confirmation and
+   check that the displayed database is your intended training snapshot.
+3. Edgar opens and pairs automatically. If the previous pairing code has already
+   been used or expired, Open ERP asks before restarting the API.
+
+These menu items require Master Schedule permission. On older Open ERP versions,
+start the desktop window directly and use **Connect...** instead.
+
+- **Connect...** pairs with Open ERP's Agent API, as in VS Code. The token is
+  kept in memory only, and Edgar disconnects when the window closes.
+- **Settings...** chooses the chat model: your signed-in GitHub Copilot account,
+  or an OpenAI-compatible server such as Ollama. API keys are not saved.
+- The SDK runs in empty mode, so the model has only Edgar's tools, with no shell
+  or file access. Each Open ERP tool asks **Yes/No** first.
+- Tool names, descriptions and schemas come from `package.json`, the personality
+  from `.github\agents\edgar.agent.md` and the screen guide from `guide\`.
+- The window supports the screen guide, jobs, record timestamps, part steps, contacts,
+  ordered-together groups and Crystal Ball numbers, and showing modules,
+  records, parts and Crystal Ball filters. Step edits, Material Planner lines,
+  saved PDFs, Gmail drafts and supplier pages are still VS Code only.
+- The Copilot runtime keeps chat logs, including tool results, under
+  `%LOCALAPPDATA%\Edgar\copilot`.
 
 ## Live-data snapshots
 
@@ -199,8 +263,12 @@ Choosing an example database switches Edgar back to example-marker validation.
 
 ## Tests
 
-Run `python -m unittest discover -s tests` from this folder. Tests create temporary
-fictional SQLite files and never access a real database.
+Run `python -m pytest tests` from this folder in a Python environment with
+`pytest` and Open ERP's `qms_common` library installed. This runs both the
+unittest-based query tests and the pytest-based desktop tests. Tests create temporary
+fictional SQLite files and never access a real database. `test_screen_guide.py`
+checks that every bold label in the [guide](guide/) appears in Open ERP's source;
+it looks for `..\Open-ERP-DEV` (or `OPEN_ERP_SOURCE`) and is skipped without it.
 
 `tests\extension-smoke.js` checks the extension's tools against a stubbed VS Code
 and Agent API. Run it with Node.js (or VS Code's bundled runtime with

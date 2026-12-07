@@ -2,6 +2,7 @@
 
 const vscode = require('vscode');
 const path = require('path');
+const fs = require('fs/promises');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
 
@@ -146,7 +147,8 @@ async function connectAgentApi(context) {
         return;
     }
     const answer = await vscode.window.showWarningMessage(
-        'Edgar will receive read-only jobs and schedule data from the Open ERP window you pair with. ' +
+        'Edgar will receive permitted Open ERP records when you approve a read, including record identifiers ' +
+        'and timestamps and, for Time Tracker, permitted employee names and session times. ' +
         'Confirm in Open ERP that its displayed database is your training snapshot, not the live database. ' +
         'Results are sent to your selected chat model.',
         { modal: true },
@@ -223,7 +225,7 @@ function describeOpenErpRecord(input) {
         input.part_number && `part ${input.part_number}`,
         typeof input.revision === 'string' && `revision ${input.revision || '(blank)'}`
     ].filter(Boolean);
-    return `${kind} ${input.number}${details.length ? ` (${details.join(', ')})` : ''} ` +
+    return `${kind} ${input.number || '(unnumbered)'}${details.length ? ` (${details.join(', ')})` : ''} ` +
         `in ${builder[input.kind] || 'its builder'}`;
 }
 
@@ -246,6 +248,15 @@ const openErpModuleLabels = {
     material_certificates: 'Material Certificates',
     tooling_library: 'Tooling Library'
 };
+
+const screenGuideLabels = { open_erp: 'Open ERP main window', ...openErpModuleLabels };
+
+async function readScreenGuide(extensionPath, module) {
+    if (!Object.hasOwn(screenGuideLabels, module)) {
+        throw new Error('Choose open_erp or an Open ERP module id; Employee Registry is not covered.');
+    }
+    return fs.readFile(path.join(extensionPath, 'guide', `${module}.md`), 'utf8');
+}
 
 function registerAgentApiTool(context, {
     name, route, capability, title, invocationMessage, describe, payload, confirmationMessage, timeoutMs = 30000
@@ -473,6 +484,26 @@ function activate(context) {
             })
         }),
         registerAgentApiTool(context, {
+            name: 'query_open_erp_record_timestamps',
+            route: '/v1/records/timestamps',
+            capability: 'records.timestamps',
+            title: 'Read Open ERP record timestamps',
+            invocationMessage: 'Searching Open ERP record timestamps',
+            describe: (input) => `${input.kind || 'selected'} record timestamps (search: ${JSON.stringify(input)})`,
+            payload: (input) => {
+                const body = {};
+                for (const key of [
+                    'kind', 'timestamp', 'date_from', 'date_to', 'last_days', 'order', 'limit', 'offset',
+                    'number', 'customer', 'part_number', 'revision', 'name', 'employee'
+                ]) {
+                    if (input[key] !== undefined && input[key] !== null) {
+                        body[key] = input[key];
+                    }
+                }
+                return body;
+            }
+        }),
+        registerAgentApiTool(context, {
             name: 'get_open_erp_part_operations',
             route: '/v1/parts/operations',
             capability: 'parts.operations',
@@ -537,7 +568,7 @@ function activate(context) {
             describe: (input) => `Open ${describeOpenErpRecord(input)}`,
             payload: (input) => {
                 const body = { kind: input.kind, number: input.number };
-                for (const key of ['customer', 'release_number', 'line_number', 'part_number', 'revision']) {
+                for (const key of ['customer', 'release_number', 'line_number', 'part_number', 'revision', 'record_ref']) {
                     if (input[key] !== undefined && input[key] !== null) {
                         body[key] = input[key];
                     }
@@ -790,6 +821,16 @@ function activate(context) {
                 return new vscode.LanguageModelToolResult([
                     new vscode.LanguageModelTextPart(JSON.stringify({ opened, supplier, supplier_part: part, url }))
                 ]);
+            }
+        }),
+        vscode.lm.registerTool('get_open_erp_screen_guide', {
+            prepareInvocation(options) {
+                const module = (options.input || {}).module;
+                return { invocationMessage: `Reading the ${screenGuideLabels[module] || 'Open ERP'} screen guide` };
+            },
+            async invoke(options) {
+                const guide = await readScreenGuide(context.extensionPath, (options.input || {}).module);
+                return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(guide)]);
             }
         })
     );
