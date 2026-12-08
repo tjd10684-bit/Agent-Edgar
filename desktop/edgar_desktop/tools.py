@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import json
 import os
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, MutableMapping
+from typing import Any, Callable, Literal, MutableMapping
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # Open ERP's Database > Start Assistant hands these to the program it launches.
@@ -52,7 +53,7 @@ DESKTOP_NOTE = """
 # This window
 
 You are running in the Edgar desktop window docked beside Open ERP, not in VS Code.
-Here you can read jobs, record timestamps, part steps, contacts, ordered-together
+Here you can read jobs, blanket releases, record timestamps, part steps, contacts, ordered-together
 groups and Crystal Ball numbers, read the screen guide, and show modules, records,
 parts and Crystal Ball filters in Open ERP. Every Open ERP tool asks the user
 first. Step edits, Material Planner lines, saved PDFs, Gmail drafts and supplier pages aren't
@@ -128,6 +129,7 @@ class ToolSpec:
     # Returns the confirmation text from (args, database); None means no confirmation.
     confirm: Callable[[dict, str], str] | None = None
     run: Callable[[Any, dict], dict] | None = None
+    customer_scope: Literal["customer", "filters", "parts"] | None = None
 
 
 def _read(describe: Callable[[dict], str]) -> Callable[[dict, str], str]:
@@ -170,6 +172,18 @@ SPECS: tuple[ToolSpec, ...] = (
         title="Read Open ERP jobs",
         confirm=_read(lambda a: f"job and schedule data (filters: {json.dumps(a.get('filters') or {})})"),
         run=lambda client, a: client.query_jobs(filters=a.get("filters") or {}, group_by=a.get("group_by") or None),
+        customer_scope="filters",
+    ),
+    ToolSpec(
+        name="query_open_erp_blankets",
+        activity="Reconciling Open ERP blanket releases",
+        capability="blankets.query",
+        title="Read Open ERP blanket releases",
+        confirm=_read(lambda a: f"blanket releases and quantities (search: {json.dumps(a)})"),
+        run=lambda client, a: client.query_blankets(
+            a.get("po_number"), **_pick(a, ("customer", "record_offset", "line_offset")),
+        ),
+        customer_scope="customer",
     ),
     ToolSpec(
         name="query_open_erp_record_timestamps",
@@ -183,6 +197,7 @@ SPECS: tuple[ToolSpec, ...] = (
                 "number", "customer", "part_number", "revision", "name", "employee",
             )),
         ),
+        customer_scope="customer",
     ),
     ToolSpec(
         name="get_open_erp_part_operations",
@@ -195,15 +210,20 @@ SPECS: tuple[ToolSpec, ...] = (
             revision=a["revision"] if isinstance(a.get("revision"), str) else None,
             customer=a.get("customer") or None,
         ),
+        customer_scope="customer",
     ),
     ToolSpec(
         name="query_open_erp_contacts",
         activity="Looking up contacts in the Contact Registry",
         capability="contacts.query",
         title="Read Open ERP contacts",
-        confirm=_read(lambda a: f"Contact Registry emails and phone numbers matching {json.dumps(a.get('name') or '')}"),
+        confirm=_read(lambda a: (
+            f"Contact Registry {'company names and codes' if a.get('identities_only') else 'emails and phone numbers'} "
+            f"matching {json.dumps(a.get('name') or '')}"
+        )),
         run=lambda client, a: client.query_contacts(
             a.get("name"), kind=a.get("kind") or None, include_inactive=bool(a.get("include_inactive")),
+            **({"identities_only": True} if a.get("identities_only") else {}),
         ),
     ),
     ToolSpec(
@@ -215,6 +235,7 @@ SPECS: tuple[ToolSpec, ...] = (
         run=lambda client, a: client.ordered_together(**_pick(
             a, ("years", "min_orders", "together", "pairs_only", "customer", "part_number", "limit"),
         )),
+        customer_scope="customer",
     ),
     ToolSpec(
         name="get_open_erp_crystal_ball_numbers",
@@ -225,6 +246,7 @@ SPECS: tuple[ToolSpec, ...] = (
         run=lambda client, a: client.crystal_ball_parts(
             _crystal_ball_parts(a, blank_revision=False), year=a.get("year") or None,
         ),
+        customer_scope="parts",
     ),
     ToolSpec(
         name="open_open_erp_module",
@@ -278,6 +300,82 @@ SPECS: tuple[ToolSpec, ...] = (
     ),
 )
 SPECS_BY_NAME = {spec.name: spec for spec in SPECS}
+
+
+def _customer_targets(args: dict, scope: str | None) -> list[dict]:
+    if scope == "customer":
+        return [args]
+    if scope == "filters":
+        filters = args.get("filters")
+        return [filters] if isinstance(filters, dict) else []
+    if scope == "parts":
+        return [part for part in _parts(args) if isinstance(part, dict)]
+    return []
+
+
+def _has_customer(args: dict, scope: str | None) -> bool:
+    return any(isinstance(target.get("customer"), str) and target["customer"].strip()
+               for target in _customer_targets(args, scope))
+
+
+def _customer_check_notice(args: dict) -> str:
+    notice = " First check customer names and codes in the Contact Registry, including inactive customers."
+    if args.get("search_customer_as_entered") is True:
+        notice += " Use customer text as entered even if the registry differs; some searches match substrings."
+    return notice
+
+
+def _identity_response(lookup: dict) -> tuple[dict, list]:
+    resolution = lookup.get("resolution") if isinstance(lookup, dict) else None
+    companies = lookup.get("companies") if isinstance(lookup, dict) else None
+    if (
+        not isinstance(lookup, dict)
+        or set(lookup) - {"api_version", "request", "scope", "companies", "total", "truncated", "resolution"}
+        or ("request" in lookup and (not isinstance(lookup["request"], dict)
+            or set(lookup["request"]) - {"name", "kind", "include_inactive", "identities_only"}))
+        or not isinstance(resolution, dict)
+        or set(resolution) - {"status", "customer"}
+        or resolution.get("status") not in ("resolved", "ambiguous", "not_found")
+        or not isinstance(companies, list)
+        or not all(
+            isinstance(company, dict)
+            and not set(company) - {"company", "contact_code", "inactive", "match"}
+            and isinstance(company.get("company"), str)
+            and isinstance(company.get("contact_code"), str)
+            for company in companies
+        )
+    ):
+        raise ToolError("Open ERP returned an invalid Contact Registry identity response; no results were shared.")
+    matched = resolution.get("customer")
+    if resolution["status"] == "resolved" and (
+        not isinstance(matched, str) or not matched.strip()
+        or not any(company["company"] == matched for company in companies)
+    ):
+        raise ToolError("Open ERP returned an invalid customer identity; no results were shared.")
+    return resolution, companies
+
+
+def _checked_customer(lookup: dict, name: str, as_entered: bool) -> tuple[str, dict]:
+    resolution, companies = _identity_response(lookup)
+    status = resolution["status"]
+    matched = resolution.get("customer")
+    if status != "resolved" and not as_entered:
+        choices = [
+            {"name": company["company"], "code": company["contact_code"], "inactive": company.get("inactive")}
+            for company in companies
+        ]
+        raise ToolError(
+            f"Contact Registry could not uniquely identify customer {json.dumps(name)}. "
+            f"Possible matches: {json.dumps(choices)}"
+            f"{' (more matches exist)' if lookup.get('truncated') else ''}. "
+            "No customer-filtered search was run; ask which customer or whether to search the text as entered."
+        )
+    used = name if as_entered else matched
+    return used, {
+        "requested": name, "used": used, "registry_status": status,
+        "mode": "as_entered" if as_entered else "registry_name",
+        "note": "Searches use saved customer text; alternate or historical names may be missed.",
+    }
 
 
 def load_tool_definitions(manifest: Path = REPO_ROOT / "package.json") -> list[dict]:
@@ -346,8 +444,11 @@ class Toolbox:
         spec = SPECS_BY_NAME.get(name)
         if spec is None or spec.confirm is None:
             return None
-        return spec.title, spec.confirm(args if isinstance(args, dict) else {},
-                                        self.database or "the paired Open ERP database")
+        args = args if isinstance(args, dict) else {}
+        message = spec.confirm(args, self.database or "the paired Open ERP database")
+        if _has_customer(args, spec.customer_scope):
+            message += _customer_check_notice(args)
+        return spec.title, message
 
     def activity(self, name: str, args: dict) -> str:
         if name == "get_open_erp_screen_guide" and isinstance(args, dict):
@@ -369,8 +470,45 @@ class Toolbox:
             raise ToolError(
                 "The paired Open ERP does not offer this capability. Update and restart Open ERP, then reconnect Edgar."
             )
+        if name == "query_open_erp_contacts":
+            identities_only = args.get("identities_only", False)
+            if not isinstance(identities_only, bool):
+                raise ToolError("identities_only must be a boolean.")
+            if identities_only and "contacts.identities" not in self.capabilities:
+                raise ToolError(
+                    "The paired Open ERP cannot safely return company identities only. "
+                    "Update and restart Open ERP, then reconnect Edgar; no contact search was run."
+                )
+        as_entered = args.get("search_customer_as_entered", False)
+        if spec.customer_scope and not isinstance(as_entered, bool):
+            raise ToolError("search_customer_as_entered must be a boolean.")
         try:
+            resolutions = []
+            if _has_customer(args, spec.customer_scope):
+                if "contacts.identities" not in self.capabilities:
+                    raise ToolError(
+                        "The paired Open ERP cannot check customer names in the Contact Registry. "
+                        "Update and restart Open ERP, then reconnect Edgar; no customer search was run."
+                    )
+                args = deepcopy(args)
+                checked = {}
+                for target in _customer_targets(args, spec.customer_scope):
+                    customer = target.get("customer")
+                    if not isinstance(customer, str) or not customer.strip():
+                        continue
+                    key = customer.strip().casefold()
+                    if key not in checked:
+                        lookup = self.client.query_contacts(
+                            customer, kind="customer", include_inactive=True, identities_only=True,
+                        )
+                        checked[key] = _checked_customer(lookup, customer, as_entered)
+                        resolutions.append(checked[key][1])
+                    target["customer"] = checked[key][0]
             result = spec.run(self.client, args)
+            if name == "query_open_erp_contacts" and args.get("identities_only") is True:
+                _identity_response(result)
+            if resolutions:
+                result["edgar_customer_resolution"] = resolutions
         except ValueError as error:
             raise ToolError(str(error)) from error
         except Exception as error:

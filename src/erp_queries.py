@@ -1,10 +1,12 @@
 """Read fixed, limited summaries from a selected Open ERP database."""
 
 import json
+import re
 import sqlite3
 import sys
 from contextlib import closing, contextmanager
 from datetime import date
+from difflib import SequenceMatcher
 from pathlib import Path
 
 
@@ -57,6 +59,8 @@ WHERE ordered_quantity = (SELECT MAX(ordered_quantity) FROM eligible)
 ORDER BY kind, po_number, line_number, part_number, identity
 """
 
+MAX_CUSTOMER_MATCHES = 20
+
 
 @contextmanager
 def open_database(database: Path, mode: str):
@@ -74,6 +78,81 @@ def open_database(database: Path, mode: str):
             if marker is None or marker["value"] != "1":
                 raise ValueError("This database does not have the supported Open ERP example marker.")
         yield connection
+
+
+def resolve_customer(connection: sqlite3.Connection, name: str, as_entered: bool) -> tuple[str, dict]:
+    """Check only the selected database; a paired Open ERP may use another database."""
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(customers)")}
+    if not {"name", "customer_code", "is_customer", "inactive"}.issubset(columns):
+        if not as_entered:
+            raise ValueError(
+                "The selected database has no usable Contact Registry; no customer-filtered search was run. "
+                "Choose a snapshot with the registry or ask whether to search the text as entered."
+            )
+        return name, {
+            "requested": name, "used": name, "registry_status": "unavailable", "mode": "as_entered",
+            "note": "The selected database's Contact Registry was unavailable; only this saved spelling was searched.",
+        }
+
+    companies = list(connection.execute(
+        "SELECT name, customer_code, inactive FROM customers WHERE is_customer "
+        "ORDER BY name COLLATE NOCASE, customer_code COLLATE NOCASE"
+    ))
+
+    def normalized(value):
+        return (value or "").strip().casefold()
+
+    requested = normalized(name)
+    matches = []
+    exact = []
+    for company in companies:
+        company_name = normalized(company["name"])
+        code = normalized(company["customer_code"])
+        words = re.findall(r"[^\W_]+", company_name)
+        initials = "".join(word[0] for word in words) if len(words) > 1 else ""
+        if requested == company_name or requested == code:
+            exact.append(company)
+            matches.append(company)
+        elif requested in company_name or requested in code or requested == initials:
+            matches.append(company)
+
+    if not matches and len(requested) >= 5:
+        matches = [
+            company for company in companies
+            if len(normalized(company["name"])) >= 5
+            and SequenceMatcher(None, requested, normalized(company["name"])).ratio() >= 0.9
+        ]
+
+    resolved = None
+    if len(exact) == 1 and normalized(exact[0]["name"]):
+        same_name = [company for company in companies if normalized(company["name"]) == normalized(exact[0]["name"])]
+        if len(same_name) == 1:
+            resolved = exact[0]
+        else:
+            matches = list(exact) + [company for company in same_name if company not in matches] + [
+                company for company in matches if company not in exact
+            ]
+    matches.sort(key=lambda company: (
+        company not in exact, normalized(company["name"]), normalized(company["customer_code"])
+    ))
+    status = "resolved" if resolved else "ambiguous" if matches else "not_found"
+    if status != "resolved" and not as_entered:
+        choices = [
+            {"name": company["name"], "code": company["customer_code"], "inactive": bool(company["inactive"])}
+            for company in matches[:MAX_CUSTOMER_MATCHES]
+        ]
+        raise ValueError(
+            f"The selected database's Contact Registry could not uniquely identify customer {json.dumps(name)}. "
+            f"Possible matches: {json.dumps(choices)}"
+            f"{' (more matches exist)' if len(matches) > MAX_CUSTOMER_MATCHES else ''}. "
+            "No customer-filtered search was run; ask which customer or whether to search the text as entered."
+        )
+    used = name if as_entered else resolved["name"]
+    return used, {
+        "requested": name, "used": used, "registry_status": status,
+        "mode": "as_entered" if as_entered else "registry_name",
+        "note": "Searches use saved customer text; alternate or historical names may be missed.",
+    }
 
 
 def highest_jobs(database: Path, mode: str = "example") -> dict:
@@ -153,7 +232,10 @@ def next_due_po(database: Path, mode: str = "example", today: date | None = None
 def query_business(database: Path, mode: str, options: dict, today: date | None = None) -> dict:
     if not isinstance(options, dict):
         raise ValueError("Query parameters must be an object.")
-    allowed = {"dataset", "customer", "part_number", "revision", "date_from", "date_to", "include_closed"}
+    allowed = {
+        "dataset", "customer", "part_number", "revision", "date_from", "date_to",
+        "include_closed", "search_customer_as_entered",
+    }
     if set(options) - allowed:
         raise ValueError("Unsupported query parameter.")
     dataset = options.get("dataset")
@@ -165,6 +247,10 @@ def query_business(database: Path, mode: str, options: dict, today: date | None 
     include_closed = options.get("include_closed", False)
     if not isinstance(include_closed, bool):
         raise ValueError("include_closed must be a boolean.")
+    as_entered = options.get("search_customer_as_entered", False)
+    if not isinstance(as_entered, bool):
+        raise ValueError("search_customer_as_entered must be a boolean.")
+    options = {key: value for key, value in options.items() if key != "search_customer_as_entered"}
     if dataset == "part_history" and not options.get("part_number", "").strip():
         raise ValueError("A part number is required for part history.")
     if dataset == "part_history" and (include_closed or "date_from" in options or "date_to" in options):
@@ -199,7 +285,10 @@ def query_business(database: Path, mode: str, options: dict, today: date | None 
     def limited(rows):
         return {"records": rows[:100], "truncated": len(rows) > 100}
 
+    customer_resolution = None
     with open_database(database, mode) as connection:
+        if options.get("customer", "").strip():
+            options["customer"], customer_resolution = resolve_customer(connection, options["customer"], as_entered)
         if dataset == "purchase_orders":
             records = []
             rows = connection.execute("""
@@ -285,6 +374,8 @@ def query_business(database: Path, mode: str, options: dict, today: date | None 
     result["database_mode"] = mode
     result["as_of_date"] = today.isoformat()
     result["filters"] = options
+    if customer_resolution:
+        result["edgar_customer_resolution"] = [customer_resolution]
     if dates:
         result["date_filter_note"] = "Rows without valid dates are excluded from date-filtered results."
     return result

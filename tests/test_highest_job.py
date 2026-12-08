@@ -38,6 +38,8 @@ class HighestJobTests(unittest.TestCase):
             CREATE TABLE quote_line_items (id TEXT, quote_id TEXT, position INTEGER, part_number TEXT, revision TEXT);
             CREATE TABLE employees (id TEXT, name TEXT, pay TEXT);
             INSERT INTO employees VALUES ('employee', 'PRIVATE EMPLOYEE', 'PRIVATE PAY');
+            CREATE TABLE customers (name TEXT, customer_code TEXT, is_customer INTEGER, inactive INTEGER);
+            INSERT INTO customers VALUES ('Example', 'EX', 1, 0);
             CREATE TABLE crystal_ball_parts (id TEXT, customer TEXT, part_number TEXT, revision TEXT, notes TEXT);
             CREATE TABLE crystal_ball_history (part_id TEXT, year INTEGER, quantity INTEGER, revenue REAL);
         """)
@@ -172,6 +174,64 @@ class HighestJobTests(unittest.TestCase):
         self.assertIn("without valid dates", result["date_filter_note"])
         all_rows = module.query_business(self.path, "example", {"dataset": "purchase_orders", "include_closed": True})
         self.assertEqual(len(all_rows["records"]), 4)
+
+    def test_business_customer_code_uses_selected_snapshot_registry(self):
+        self.add_order("acme-order", 10)
+        self.db.execute("UPDATE purchase_orders SET customer='Acme Tooling' WHERE id='acme-order'")
+        self.db.execute("INSERT INTO customers VALUES ('Acme Tooling', 'ACM', 1, 1)")
+        self.db.commit()
+        options = {"dataset": "purchase_orders", "customer": "ACM"}
+        result = module.query_business(self.path, "snapshot", options)
+        self.assertEqual([row["po_number"] for row in result["records"]], ["acme-order"])
+        self.assertEqual(result["edgar_customer_resolution"][0]["used"], "Acme Tooling")
+        self.assertEqual(options["customer"], "ACM")
+        with self.assertRaisesRegex(ValueError, "Possible matches.*Acme Tooling.*No customer-filtered search"):
+            module.query_business(self.path, "snapshot", {**options, "customer": "AT"})
+        with self.assertRaisesRegex(ValueError, "Possible matches.*Acme Tooling.*No customer-filtered search"):
+            module.query_business(self.path, "snapshot", {**options, "customer": "Acme Toolng"})
+        self.db.execute("INSERT INTO customers VALUES ('Alpine Works', 'ACM', 1, 0)")
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "Possible matches.*Alpine Works.*No customer-filtered search"):
+            module.query_business(self.path, "snapshot", options)
+        self.db.execute("DELETE FROM customers WHERE name='Alpine Works'")
+        self.db.execute("INSERT INTO customers VALUES ('Acme Tooling', 'OTHER', 1, 0)")
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "Possible matches.*OTHER.*No customer-filtered search"):
+            module.query_business(self.path, "snapshot", options)
+
+    def test_business_unresolved_customer_requires_explicit_literal_search(self):
+        self.add_order("example-order", 10)
+        self.db.execute("INSERT INTO customers VALUES ('Example Devices', 'ED', 1, 0)")
+        self.db.commit()
+        for name in ("Exa", "unknown"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "No customer-filtered search"):
+                module.query_business(self.path, "example", {"dataset": "purchase_orders", "customer": name})
+        result = module.query_business(self.path, "example", {
+            "dataset": "purchase_orders", "customer": "EX", "search_customer_as_entered": True,
+        })
+        self.assertEqual(result["records"], [])
+        self.assertEqual(result["edgar_customer_resolution"][0]["mode"], "as_entered")
+        self.assertEqual(result["edgar_customer_resolution"][0]["registry_status"], "resolved")
+
+    def test_business_customer_spelling_suggestions_respect_threshold(self):
+        self.db.execute("INSERT INTO customers VALUES ('Acme Robot', 'ARB', 1, 0)")
+        self.db.commit()
+        options = {"dataset": "purchase_orders", "customer": "Acme Robox"}
+        with self.assertRaisesRegex(ValueError, "Possible matches.*Acme Robot"):
+            module.query_business(self.path, "snapshot", options)
+        with self.assertRaisesRegex(ValueError, r"Possible matches: \[\]"):
+            module.query_business(self.path, "snapshot", {**options, "customer": "Acme Rxxot"})
+
+    def test_business_missing_registry_is_reported_and_requires_explicit_literal_search(self):
+        self.add_order("example-order", 10)
+        self.db.execute("DROP TABLE customers")
+        self.db.commit()
+        options = {"dataset": "purchase_orders", "customer": "Example"}
+        with self.assertRaisesRegex(ValueError, "no usable Contact Registry"):
+            module.query_business(self.path, "snapshot", options)
+        result = module.query_business(self.path, "snapshot", {**options, "search_customer_as_entered": True})
+        self.assertEqual([row["po_number"] for row in result["records"]], ["example-order"])
+        self.assertEqual(result["edgar_customer_resolution"][0]["registry_status"], "unavailable")
 
     def test_business_quote_followups_filter_without_employee_fields(self):
         self.db.executemany("INSERT INTO quotes VALUES (?, ?, 'Example', 'employee')",

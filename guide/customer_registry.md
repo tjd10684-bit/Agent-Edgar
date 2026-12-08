@@ -44,6 +44,7 @@ Use it for: keeping the master list of customer and supplier companies: address,
 - Why isn't a customer in a dropdown? Check **Status** is Active and **Customer** is ticked.
 - Where are the NDA or agreements? Select the company, **Documents...**.
 - What's the code for invoice numbers? **Code** column / **Contact Code** field.
+- Which customer does a code mean? Enter it in **Search:** and compare **Code** with **Name**. Edgar can check names and codes before searching, including inactive customers, and asks when a match is uncertain.
 
 ## Getting here from other modules
 

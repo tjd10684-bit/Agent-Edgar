@@ -87,11 +87,28 @@ let documentBody;
 let moduleBody;
 let recordBody;
 let timestampsBody;
+let jobsBody;
+let blanketsBody;
 let togetherBody;
 let crystalBallBody;
 let numbersBody;
+const contactRequests = [];
+const timestampRequests = [];
+let contactFailure = false;
 global.fetch = async (url, options) => {
     const route = new URL(url).pathname;
+    if (route === '/v1/contacts/query') {
+        contactRequests.push(JSON.parse(options.body));
+        if (contactFailure) {
+            return {
+                ok: false, status: 403,
+                text: async () => JSON.stringify({ error: { message: 'Contact Registry permission denied.' } })
+            };
+        }
+    }
+    if (route === '/v1/jobs/query') {
+        jobsBody = JSON.parse(options.body);
+    }
     if (route === '/v1/crystal-ball/parts') {
         numbersBody = JSON.parse(options.body);
     }
@@ -109,6 +126,10 @@ global.fetch = async (url, options) => {
     }
     if (route === '/v1/records/timestamps') {
         timestampsBody = JSON.parse(options.body);
+        timestampRequests.push(timestampsBody);
+    }
+    if (route === '/v1/blankets/query') {
+        blanketsBody = JSON.parse(options.body);
     }
     if (route === '/v1/parts/edit-step') {
         editStepBody = JSON.parse(options.body);
@@ -125,8 +146,8 @@ global.fetch = async (url, options) => {
             access_token: 'paired-token',
             database_name: 'training.sqlite3',
             capabilities: [
-                'jobs.query', 'parts.operations', 'parts.open', 'parts.edit_step', 'material_plans.add_lines',
-                'contacts.query', 'documents.show', 'modules.open', 'records.open', 'records.timestamps',
+                'jobs.query', 'blankets.query', 'parts.operations', 'parts.open', 'parts.edit_step', 'material_plans.add_lines',
+                'contacts.query', 'contacts.identities', 'documents.show', 'modules.open', 'records.open', 'records.timestamps',
                 'parts.ordered_together', 'crystal_ball.show_parts', 'crystal_ball.parts'
             ]
         }
@@ -141,10 +162,32 @@ global.fetch = async (url, options) => {
             ? { module: 'material_planner', label: 'Material Planner', opened: true }
         : route === '/v1/records/open'
             ? { kind: 'job', module: 'Job Builder', number: '9001', line_number: 2, opened: true }
+        : route === '/v1/blankets/query'
+            ? { records: [{ part_number: 'PART-A', remaining_unreleased: 45 }], total: 1 }
         : route === '/v1/records/timestamps'
-            ? { records: [{ number: 'Q-7', customer: 'Fictional Customer', record_ref: 'quote-1' }], total: 1 }
+            ? timestampsBody.kind === 'part'
+                ? { records: [], total: timestampsBody.customer === 'Acme Tooling' ? 2 : 0 }
+                : { records: [{ number: 'Q-7', customer: 'Fictional Customer', record_ref: 'quote-1' }], total: 1 }
         : route === '/v1/contacts/query'
-            ? { companies: [{ company: 'Fictional Customer', email: 'buyer@example.com', contacts: [] }], total: 1 }
+            ? contactRequests[contactRequests.length - 1].identities_only
+                ? (() => {
+                    const name = contactRequests[contactRequests.length - 1].name.trim().toLowerCase();
+                    const companies = name === 'unsafe'
+                        ? [{ company: 'Unsafe Fictional', contact_code: 'BAD', email: 'private@example.test' }]
+                        : name === 'ac' || name === 'acm'
+                        ? [{ company: 'Acme Tooling', contact_code: 'ACM', inactive: false }]
+                        : name === 'fictional customer'
+                            ? [{ company: 'Fictional Customer', contact_code: 'FC', inactive: false }]
+                            : [];
+                    return {
+                        companies,
+                        resolution: {
+                            status: name === 'ac' ? 'ambiguous' : companies.length ? 'resolved' : 'not_found',
+                            customer: name === 'ac' || !companies.length ? null : companies[0].company
+                        }
+                    };
+                })()
+                : { companies: [{ company: 'Fictional Customer', email: 'buyer@example.com', contacts: [] }], total: 1 }
             : route === '/v1/documents/show'
                 ? { found: true, shown_in_file_explorer: true, file_name: 'QUOTE Q-1.pdf' }
         : route === '/v1/jobs/query'
@@ -203,6 +246,12 @@ const smokePromise = (async () => {
     const businessPayload = JSON.parse(businessResult.content[0].value);
     assert.strictEqual(businessPayload.database_mode, 'snapshot');
     assert.ok(businessPayload.records.length);
+    assert.match(tools.query_open_erp_business.prepareInvocation({
+        input: { dataset: 'purchase_orders', customer: 'ACM' }
+    }).confirmationMessages.message.value, /selected database's Contact Registry/);
+    assert.match(tools.query_open_erp_business.prepareInvocation({
+        input: { dataset: 'purchase_orders', customer: 'ACM', search_customer_as_entered: true }
+    }).confirmationMessages.message.value, /registry differs or is unavailable/);
 
     inputValues = ['http://127.0.0.1:49152', 'one-time-code'];
     await commands['edgar.connectOpenErpAgentApi']();
@@ -214,6 +263,17 @@ const smokePromise = (async () => {
         .confirmationMessages.message.value, /training.sqlite3/);
     const jobsResult = await jobsTool.invoke({ input: { filters: { due: 'overdue' } } }, token);
     assert.strictEqual(JSON.parse(jobsResult.content[0].value).records[0].part_number, 'PART-A');
+    const jobsInput = { filters: { customer: 'ACM', status: 'NEW' } };
+    await jobsTool.invoke({ input: jobsInput }, token);
+    assert.deepStrictEqual(jobsBody.filters, { customer: 'Acme Tooling', status: 'NEW' });
+    assert.strictEqual(jobsInput.filters.customer, 'ACM');
+    const blanketsTool = tools.query_open_erp_blankets;
+    const blanketsInput = { po_number: 'B-100', customer: 'Fictional Customer', record_offset: 0, line_offset: 500 };
+    assert.match(blanketsTool.prepareInvocation({ input: blanketsInput }).confirmationMessages.message.value,
+        /B-100.*training\.sqlite3.*shared with the chat model/);
+    const blanketsResult = await blanketsTool.invoke({ input: blanketsInput }, token);
+    assert.strictEqual(JSON.parse(blanketsResult.content[0].value).records[0].remaining_unreleased, 45);
+    assert.deepStrictEqual(blanketsBody, blanketsInput);
     const partsTool = tools.get_open_erp_part_operations;
     const partsResult = await partsTool.invoke({ input: { part_number: 'PART-A' } }, token);
     const partBuild = JSON.parse(partsResult.content[0].value).builds[0];
@@ -248,6 +308,57 @@ const smokePromise = (async () => {
     state.set('edgar.agentApiCapabilities', capabilities.filter((capability) => capability !== 'records.timestamps'));
     await assert.rejects(() => timestampsTool.invoke({ input: timestampsInput }, token), /does not offer this capability/);
     state.set('edgar.agentApiCapabilities', capabilities);
+    const partSearch = { kind: 'part', timestamp: 'created_at', last_days: 30, customer: 'ACM' };
+    assert.match(timestampsTool.prepareInvocation({ input: partSearch }).confirmationMessages.message.value,
+        /Contact Registry.*including inactive/);
+    const partResult = JSON.parse((await timestampsTool.invoke({ input: partSearch }, token)).content[0].value);
+    assert.strictEqual(partResult.total, 2);
+    assert.strictEqual(partResult.edgar_customer_resolution[0].used, 'Acme Tooling');
+    assert.deepStrictEqual(contactRequests[contactRequests.length - 1], {
+        name: 'ACM', kind: 'customer', include_inactive: true, identities_only: true
+    });
+    assert.deepStrictEqual(timestampsBody, { ...partSearch, customer: 'Acme Tooling' });
+    assert.strictEqual(partSearch.customer, 'ACM');
+    for (const customer of ['Ac', 'unknown']) {
+        const searchesBefore = timestampRequests.length;
+        await assert.rejects(() => timestampsTool.invoke({ input: { kind: 'part', customer } }, token),
+            /No customer-filtered search was run/);
+        assert.strictEqual(timestampRequests.length, searchesBefore);
+    }
+    const searchesBeforeDenial = timestampRequests.length;
+    contactFailure = true;
+    await assert.rejects(() => timestampsTool.invoke({ input: partSearch }, token), /Contact Registry permission denied/);
+    contactFailure = false;
+    assert.strictEqual(timestampRequests.length, searchesBeforeDenial);
+    await assert.rejects(() => timestampsTool.invoke({
+        input: { kind: 'part', search_customer_as_entered: 'yes' }
+    }, token), /search_customer_as_entered must be a boolean/);
+    const literalSearch = { kind: 'part', customer: 'unknown', search_customer_as_entered: true };
+    assert.match(timestampsTool.prepareInvocation({ input: literalSearch }).confirmationMessages.message.value,
+        /Use customer text as entered/);
+    const literalResult = JSON.parse((await timestampsTool.invoke({ input: literalSearch }, token)).content[0].value);
+    assert.strictEqual(timestampsBody.customer, 'unknown');
+    assert.strictEqual(literalResult.edgar_customer_resolution[0].registry_status, 'not_found');
+    assert.strictEqual(literalResult.edgar_customer_resolution[0].mode, 'as_entered');
+    assert.ok(!Object.hasOwn(timestampsBody, 'search_customer_as_entered'));
+    const contactsBefore = contactRequests.length;
+    const timestampsBefore = timestampRequests.length;
+    state.set('edgar.agentApiCapabilities', capabilities.filter((capability) => capability !== 'contacts.identities'));
+    await assert.rejects(() => timestampsTool.invoke({ input: partSearch }, token), /no customer search was run/);
+    await assert.rejects(() => tools.query_open_erp_contacts.invoke({
+        input: { name: 'ACM', identities_only: true }
+    }, token), /no contact search was run/);
+    assert.strictEqual(contactRequests.length, contactsBefore);
+    assert.strictEqual(timestampRequests.length, timestampsBefore);
+    state.set('edgar.agentApiCapabilities', capabilities);
+    const identity = JSON.parse((await tools.query_open_erp_contacts.invoke({
+        input: { name: 'ACM', kind: 'customer', include_inactive: true, identities_only: true }
+    }, token)).content[0].value);
+    assert.strictEqual(identity.companies[0].company, 'Acme Tooling');
+    assert.ok(!Object.hasOwn(identity.companies[0], 'email'));
+    await assert.rejects(() => tools.query_open_erp_contacts.invoke({
+        input: { name: 'unsafe', identities_only: true }
+    }, token), /invalid Contact Registry identity response; no results were shared/);
     await recordTool.invoke({ input: { kind: 'quote', ...quote } }, token);
     assert.deepStrictEqual(recordBody, { kind: 'quote', ...quote });
     const draft = { kind: 'quote', number: '', customer: 'Fictional Customer', record_ref: 'draft-1' };
@@ -281,6 +392,15 @@ const smokePromise = (async () => {
     const numbersResult = await numbersTool.invoke({ input: numbersInput }, token);
     assert.strictEqual(JSON.parse(numbersResult.content[0].value).parts[0].stock, 9);
     assert.deepStrictEqual(numbersBody, numbersInput);
+    const codeParts = { parts: [
+        { part_number: 'PART-A', customer: 'ACM' },
+        { part_number: 'PART-B', customer: 'ACM' }
+    ] };
+    const previousContacts = contactRequests.length;
+    await numbersTool.invoke({ input: codeParts }, token);
+    assert.strictEqual(contactRequests.length, previousContacts + 1);
+    assert.ok(numbersBody.parts.every((part) => part.customer === 'Acme Tooling'));
+    assert.ok(codeParts.parts.every((part) => part.customer === 'ACM'));
     const editTool = tools.propose_open_erp_step_edit;
     const editInput = {
         ...partBuild,

@@ -51,6 +51,7 @@ Use it for: following every open PO line from order through production, delivery
 - What's the status of a PO? Type the PO number in **Search**, switch to **By PO**: **Status / Traveler** shows lines complete and **Billing** shows invoicing. Expand it for each line.
 - Which jobs are on a part? Type the part number in **Search**; check **Show closed** for history. **By PO** groups them by order.
 - How much blanket stock do we have / what must we make? **Blankets** tab: **Stock**, **Remaining** and **To Make**. Green rows are covered by stock. For other parts, right-click a line > **Show in Crystal Ball**.
+- How much of a blanket is still unreleased? **Blankets** tab: compare **Blanket Qty**, **Released**, **Invoiced** and **Remaining**; tick **Show used-up blankets** if needed. Edgar's reconciliation uses the same saved calculation, not an independent check of the customer's paperwork.
 - What has been invoiced but not paid? Set **Billing** to INVOICED (or PARTIAL); check **Inv Due** ("!" = past due), or **Calendar** in **Invoice Due** mode.
 - Which customer jobs are open? Pick the customer in **Customer**.
 - Which quotes need a follow-up? **Quotes** tab, **Show** set to "Needs follow-up".

@@ -258,8 +258,73 @@ async function readScreenGuide(extensionPath, module) {
     return fs.readFile(path.join(extensionPath, 'guide', `${module}.md`), 'utf8');
 }
 
+function customerTargets(input, scope) {
+    if (scope === 'customer') {
+        return [input];
+    }
+    if (scope === 'filters') {
+        return input.filters && typeof input.filters === 'object' && !Array.isArray(input.filters)
+            ? [input.filters] : [];
+    }
+    if (scope === 'parts') {
+        return Array.isArray(input.parts)
+            ? input.parts.filter((part) => part && typeof part === 'object' && !Array.isArray(part)) : [];
+    }
+    return [];
+}
+
+function hasCustomer(input, scope) {
+    return customerTargets(input, scope).some((item) =>
+        typeof item.customer === 'string' && item.customer.trim());
+}
+
+function identityResponse(lookup) {
+    const resolution = lookup && lookup.resolution;
+    const companies = lookup && lookup.companies;
+    const onlyKeys = (value, allowed) => value && typeof value === 'object' && !Array.isArray(value) &&
+        Object.keys(value).every((key) => allowed.includes(key));
+    if (!onlyKeys(lookup, ['api_version', 'request', 'scope', 'companies', 'total', 'truncated', 'resolution']) ||
+        (Object.hasOwn(lookup, 'request') && !onlyKeys(lookup.request, ['name', 'kind', 'include_inactive', 'identities_only'])) ||
+        !onlyKeys(resolution, ['status', 'customer']) || !['resolved', 'ambiguous', 'not_found'].includes(resolution.status) ||
+        !Array.isArray(companies) || !companies.every((company) =>
+            onlyKeys(company, ['company', 'contact_code', 'inactive', 'match']) &&
+            typeof company.company === 'string' && typeof company.contact_code === 'string')) {
+        throw new Error('Open ERP returned an invalid Contact Registry identity response; no results were shared.');
+    }
+    if (resolution.status === 'resolved' &&
+        (typeof resolution.customer !== 'string' || !resolution.customer.trim() ||
+         !companies.some((company) => company.company === resolution.customer))) {
+        throw new Error('Open ERP returned an invalid customer identity; no results were shared.');
+    }
+    return { resolution, companies };
+}
+
+function checkedCustomer(lookup, name, asEntered) {
+    const { resolution, companies } = identityResponse(lookup);
+    if (resolution.status !== 'resolved' && !asEntered) {
+        const choices = companies.map((company) => ({
+            name: company.company, code: company.contact_code, inactive: company.inactive
+        }));
+        throw new Error(
+            `Contact Registry could not uniquely identify customer ${JSON.stringify(name)}. ` +
+            `Possible matches: ${JSON.stringify(choices)}${lookup.truncated ? ' (more matches exist)' : ''}. ` +
+            'No customer-filtered search was run; ask which customer or whether to search the text as entered.'
+        );
+    }
+    const used = asEntered ? name : resolution.customer;
+    return {
+        used,
+        details: {
+            requested: name, used, registry_status: resolution.status,
+            mode: asEntered ? 'as_entered' : 'registry_name',
+            note: 'Searches use saved customer text; alternate or historical names may be missed.'
+        }
+    };
+}
+
 function registerAgentApiTool(context, {
-    name, route, capability, title, invocationMessage, describe, payload, confirmationMessage, timeoutMs = 30000
+    name, route, capability, title, invocationMessage, describe, payload, confirmationMessage,
+    customerScope, timeoutMs = 30000
 }) {
     return vscode.lm.registerTool(name, {
         prepareInvocation(options) {
@@ -270,6 +335,14 @@ function registerAgentApiTool(context, {
                     ? confirmationMessage(options.input || {}, database)
                     : `Read ${describe(options.input || {})} from ${database}? Results will be shared with the chat model.`
             );
+            if (hasCustomer(options.input || {}, customerScope)) {
+                message.appendText(' First check customer names and codes in the Contact Registry, including inactive customers.');
+                if (options.input.search_customer_as_entered === true) {
+                    message.appendText(
+                        ' Use customer text as entered even if the registry differs; some searches match substrings.'
+                    );
+                }
+            }
             return { invocationMessage, confirmationMessages: { title, message } };
         },
         async invoke(options, token) {
@@ -284,37 +357,96 @@ function registerAgentApiTool(context, {
                     'The paired Open ERP does not offer this capability. Update and restart Open ERP, then reconnect Edgar.'
                 );
             }
+            const input = options.input || {};
+            if (customerScope && input.search_customer_as_entered !== undefined &&
+                typeof input.search_customer_as_entered !== 'boolean') {
+                throw new Error('search_customer_as_entered must be a boolean.');
+            }
+            if (name === 'query_open_erp_contacts') {
+                if (input.identities_only !== undefined && typeof input.identities_only !== 'boolean') {
+                    throw new Error('identities_only must be a boolean.');
+                }
+                if (input.identities_only && (!Array.isArray(capabilities) || !capabilities.includes('contacts.identities'))) {
+                    throw new Error(
+                        'The paired Open ERP cannot safely return company identities only. ' +
+                        'Update and restart Open ERP, then reconnect Edgar; no contact search was run.'
+                    );
+                }
+            }
             const cancellation = new AbortController();
             const subscription = token.onCancellationRequested(() => cancellation.abort());
             const timeout = setTimeout(() => cancellation.abort(), timeoutMs);
             try {
-                const response = await fetch(`${endpoint}${route}`, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        Authorization: `Bearer ${accessToken}`
-                    },
-                    body: JSON.stringify(payload(options.input || {})),
-                    signal: cancellation.signal
-                });
-                const text = await response.text();
-                if (text.length > 1024 * 1024) {
-                    throw new Error('Open ERP returned a response that was too large.');
+                const post = async (requestRoute, requestBody) => {
+                    const response = await fetch(`${endpoint}${requestRoute}`, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            Authorization: `Bearer ${accessToken}`
+                        },
+                        body: JSON.stringify(requestBody),
+                        signal: cancellation.signal
+                    });
+                    const text = await response.text();
+                    if (text.length > 1024 * 1024) {
+                        throw new Error('Open ERP returned a response that was too large.');
+                    }
+                    let result;
+                    try {
+                        result = JSON.parse(text);
+                    } catch {
+                        throw new Error('Open ERP returned an invalid response.');
+                    }
+                    if (!response.ok) {
+                        if (response.status === 401) {
+                            await context.secrets.delete(agentApiTokenKey);
+                            throw new Error(
+                                'The API session expired or was disconnected. Restart Agent API in Open ERP, then connect Edgar again.'
+                            );
+                        }
+                        throw new Error(result?.error?.message || `Open ERP returned HTTP ${response.status}.`);
+                    }
+                    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+                        throw new Error('Open ERP returned an invalid response.');
+                    }
+                    return result;
+                };
+                const body = payload(input);
+                if (customerScope === 'filters' && body.filters && typeof body.filters === 'object') {
+                    body.filters = { ...body.filters };
                 }
-                let result;
-                try {
-                    result = JSON.parse(text);
-                } catch {
-                    throw new Error('Open ERP returned an invalid response.');
-                }
-                if (!response.ok) {
-                    if (response.status === 401) {
-                        await context.secrets.delete(agentApiTokenKey);
+                const resolutions = [];
+                if (hasCustomer(body, customerScope)) {
+                    if (!Array.isArray(capabilities) || !capabilities.includes('contacts.identities')) {
                         throw new Error(
-                            'The API session expired or was disconnected. Restart Agent API in Open ERP, then connect Edgar again.'
+                            'The paired Open ERP cannot check customer names in the Contact Registry. ' +
+                            'Update and restart Open ERP, then reconnect Edgar; no customer search was run.'
                         );
                     }
-                    throw new Error(result.error?.message || `Open ERP returned HTTP ${response.status}.`);
+                    const checked = new Map();
+                    for (const target of customerTargets(body, customerScope)) {
+                        if (typeof target.customer !== 'string' || !target.customer.trim()) {
+                            continue;
+                        }
+                        const original = target.customer;
+                        const key = original.trim().toLowerCase();
+                        if (!checked.has(key)) {
+                            const lookup = await post('/v1/contacts/query', {
+                                name: original, kind: 'customer', include_inactive: true, identities_only: true
+                            });
+                            const entry = checkedCustomer(lookup, original, input.search_customer_as_entered === true);
+                            checked.set(key, entry);
+                            resolutions.push(entry.details);
+                        }
+                        target.customer = checked.get(key).used;
+                    }
+                }
+                const result = await post(route, body);
+                if (name === 'query_open_erp_contacts' && input.identities_only === true) {
+                    identityResponse(result);
+                }
+                if (resolutions.length) {
+                    result.edgar_customer_resolution = resolutions;
                 }
                 return new vscode.LanguageModelToolResult([
                     new vscode.LanguageModelTextPart(JSON.stringify(result))
@@ -436,6 +568,14 @@ function activate(context) {
                 );
                 if (query === 'business') {
                     message.appendText(` Filters: ${JSON.stringify(options.input)}`);
+                    if (typeof options.input?.customer === 'string' && options.input.customer.trim()) {
+                        message.appendText(
+                            ' First check names and codes in the selected database\'s Contact Registry, including inactive customers.'
+                        );
+                        if (options.input.search_customer_as_entered === true) {
+                            message.appendText(' Use customer text as entered even if the registry differs or is unavailable.');
+                        }
+                    }
                 }
                 return {
                     invocationMessage: `Finding ${subject}`,
@@ -477,10 +617,26 @@ function activate(context) {
             capability: 'jobs.query',
             title: 'Read Open ERP jobs',
             invocationMessage: 'Querying Open ERP jobs and schedule',
+            customerScope: 'filters',
             describe: (input) => `job and schedule data (filters: ${JSON.stringify(input.filters || {})})`,
             payload: (input) => ({
                 filters: input.filters || {},
                 ...(input.group_by ? { group_by: input.group_by } : {})
+            })
+        }),
+        registerAgentApiTool(context, {
+            name: 'query_open_erp_blankets',
+            route: '/v1/blankets/query',
+            capability: 'blankets.query',
+            title: 'Read Open ERP blanket releases',
+            invocationMessage: 'Reconciling Open ERP blanket releases',
+            customerScope: 'customer',
+            describe: (input) => `blanket releases and quantities (search: ${JSON.stringify(input)})`,
+            payload: (input) => ({
+                po_number: input.po_number,
+                ...(typeof input.customer === 'string' ? { customer: input.customer } : {}),
+                ...(input.record_offset != null ? { record_offset: input.record_offset } : {}),
+                ...(input.line_offset != null ? { line_offset: input.line_offset } : {})
             })
         }),
         registerAgentApiTool(context, {
@@ -489,6 +645,7 @@ function activate(context) {
             capability: 'records.timestamps',
             title: 'Read Open ERP record timestamps',
             invocationMessage: 'Searching Open ERP record timestamps',
+            customerScope: 'customer',
             describe: (input) => `${input.kind || 'selected'} record timestamps (search: ${JSON.stringify(input)})`,
             payload: (input) => {
                 const body = {};
@@ -509,6 +666,7 @@ function activate(context) {
             capability: 'parts.operations',
             title: 'Read Open ERP part operations',
             invocationMessage: 'Reading Open ERP Part Builder steps',
+            customerScope: 'customer',
             describe: (input) => `Part Builder steps for ${JSON.stringify(input.part_number || '')}`,
             payload: (input) => {
                 const body = { part_number: input.part_number };
@@ -582,6 +740,7 @@ function activate(context) {
             capability: 'parts.ordered_together',
             title: 'Find Open ERP parts ordered together',
             invocationMessage: 'Finding parts that customers order together',
+            customerScope: 'customer',
             describe: (input) => {
                 const options = { years: 3, min_orders: 3, together: 'po', ...input };
                 return `parts ordered together (${options.together === 'due_date' ? 'same due date' : 'same PO'}, ` +
@@ -628,6 +787,7 @@ function activate(context) {
             capability: 'crystal_ball.parts',
             title: 'Read Crystal Ball numbers',
             invocationMessage: 'Reading Crystal Ball stock and forecast numbers',
+            customerScope: 'parts',
             describe: (input) => {
                 const parts = Array.isArray(input.parts) ? input.parts : [];
                 const names = parts.slice(0, 5).map((part) => part.part_number).join(', ');
@@ -732,7 +892,9 @@ function activate(context) {
             capability: 'contacts.query',
             title: 'Read Open ERP contacts',
             invocationMessage: 'Looking up contacts in the Contact Registry',
-            describe: (input) => `Contact Registry emails and phone numbers matching ${JSON.stringify(input.name || '')}`,
+            describe: (input) =>
+                `Contact Registry ${input.identities_only ? 'company names and codes' : 'emails and phone numbers'} ` +
+                `matching ${JSON.stringify(input.name || '')}`,
             payload: (input) => {
                 const body = { name: input.name };
                 if (input.kind) {
@@ -740,6 +902,9 @@ function activate(context) {
                 }
                 if (input.include_inactive) {
                     body.include_inactive = true;
+                }
+                if (input.identities_only) {
+                    body.identities_only = true;
                 }
                 return body;
             }

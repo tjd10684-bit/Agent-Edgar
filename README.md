@@ -32,9 +32,31 @@ inspection workbooks are not searched. Edgar can open an exact saved part, PO,
 quote or invoice from a result; opening a job shows its customer PO line, not
 necessarily that exact job.
 
+For customer-filtered searches, Edgar first checks names and codes in the
+Contact Registry, including inactive customers. A unique exact name or code
+is used automatically; close matches need your clarification rather than being
+reported as zero records. In paired Open ERP, this check needs Contact Registry
+permission and a current Agent API. Example and snapshot searches use the
+registry in the selected file, not a separately paired database; snapshot reads
+do not enforce the running Open ERP user's permissions. If you ask to search text
+as entered, Edgar explains that the name is unverified or may match differently.
+Records saved under older or alternate customer names may still be missed.
+
+When counting new parts by creation date, the timestamp tool counts saved
+Part Builder records, including revisions; it does not necessarily count
+distinct part numbers or first orders. Missing or invalid timestamps can affect
+the count.
+
 The `#edgarPartOperations` tool reads a part's saved Part Builder steps and
 bar/plate stock sizing through the same Agent API, for questions such as "What is
 the cut size for P-10?". Prices and costs are omitted.
+
+`#edgarBlankets` reads a blanket PO's saved parts, balance lines and releases,
+including closed releases, and explains remaining-unreleased and open-release
+quantities. It flags unmatched releases and quantity problems. Its totals use the
+same calculation as Master Schedule: they do not independently verify the
+customer's original PO or unsaved screen changes. Invoice quantities are read,
+but prices and amounts are not.
 
 If you explicitly ask Edgar to show you a matching build, `#edgarOpenPart`
 navigates the running Open ERP window to that build. Edgar confirms the action
@@ -234,7 +256,7 @@ start the desktop window directly and use **Connect...** instead.
   or file access. Each Open ERP tool asks **Yes/No** first.
 - Tool names, descriptions and schemas come from `package.json`, the personality
   from `.github\agents\edgar.agent.md` and the screen guide from `guide\`.
-- The window supports the screen guide, jobs, record timestamps, part steps, contacts,
+- The window supports the screen guide, jobs, blanket reconciliation, record timestamps, part steps, contacts,
   ordered-together groups and Crystal Ball numbers, and showing modules,
   records, parts and Crystal Ball filters. Step edits, Material Planner lines,
   saved PDFs, Gmail drafts and supplier pages are still VS Code only.

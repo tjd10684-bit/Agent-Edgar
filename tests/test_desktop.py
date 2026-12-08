@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -20,7 +21,10 @@ class FakeClient:
     def pair(self, code):
         return {
             "database_name": "Training snapshot",
-            "capabilities": ["jobs.query", "parts.open", "records.timestamps", "records.open"],
+            "capabilities": [
+                "jobs.query", "blankets.query", "parts.open", "records.timestamps", "records.open",
+                "contacts.query", "contacts.identities", "crystal_ball.parts",
+            ],
         }
 
     def open_part(self, **kwargs):
@@ -29,16 +33,40 @@ class FakeClient:
 
     def query_record_timestamps(self, kind, **kwargs):
         self.calls.append(("query_record_timestamps", kind, kwargs))
+        if kind == "part":
+            return {"total": 2 if kwargs.get("customer") == "Acme Tooling" else 0, "records": []}
         return {"records": [{"number": "Q-7", "customer": "Acme", "record_ref": "quote-1"}]}
+
+    def query_contacts(self, name, **kwargs):
+        self.calls.append(("query_contacts", name, kwargs))
+        matches = {
+            "ACM": {"resolution": {"status": "resolved", "customer": "Acme Tooling"},
+                    "companies": [{"company": "Acme Tooling", "contact_code": "ACM", "inactive": False}]},
+            "Ac": {"resolution": {"status": "ambiguous", "customer": None},
+                   "companies": [{"company": "Acme Tooling", "contact_code": "ACM", "inactive": False}]},
+            "unknown": {"resolution": {"status": "not_found", "customer": None}, "companies": []},
+        }
+        return matches[name]
+
+    def query_blankets(self, po_number, **kwargs):
+        self.calls.append(("query_blankets", po_number, kwargs))
+        return {"records": [{"part_number": "P-10", "remaining_unreleased": 45}]}
 
     def open_record(self, kind, number, **kwargs):
         self.calls.append(("open_record", kind, number, kwargs))
         return {"opened": True}
 
     def query_jobs(self, **kwargs):
+        if kwargs.get("filters", {}).get("customer"):
+            self.calls.append(("query_jobs", kwargs))
+            return {"records": [], "total": 0}
         error = RuntimeError("expired")
         error.status = 401
         raise error
+
+    def crystal_ball_parts(self, parts, **kwargs):
+        self.calls.append(("crystal_ball_parts", parts, kwargs))
+        return {"parts": parts}
 
 
 def paired_toolbox():
@@ -101,6 +129,113 @@ def test_timestamp_tool_confirms_read_and_can_open_the_selected_record():
     assert "quote (unnumbered)" in toolbox.confirmation(
         "open_open_erp_record", {"kind": "quote", "number": "", "record_ref": "draft-1"},
     )[1]
+
+
+def test_customer_code_is_resolved_before_counting_saved_parts():
+    toolbox = paired_toolbox()
+    args = {"kind": "part", "timestamp": "created_at", "customer": "ACM", "last_days": 30}
+    title, message = toolbox.confirmation("query_open_erp_record_timestamps", args)
+    assert title == "Read Open ERP record timestamps"
+    assert "Contact Registry" in message and "including inactive" in message
+    result = json.loads(toolbox.execute("query_open_erp_record_timestamps", args))
+    assert result["total"] == 2
+    assert result["edgar_customer_resolution"][0]["used"] == "Acme Tooling"
+    assert toolbox.client.calls == [
+        ("query_contacts", "ACM", {"kind": "customer", "include_inactive": True, "identities_only": True}),
+        ("query_record_timestamps", "part", {
+            "timestamp": "created_at", "last_days": 30, "customer": "Acme Tooling",
+        }),
+    ]
+    assert args["customer"] == "ACM"
+
+
+@pytest.mark.parametrize("name", ["Ac", "unknown"])
+def test_uncertain_customer_never_runs_the_record_search(name):
+    toolbox = paired_toolbox()
+    with pytest.raises(ToolError, match="No customer-filtered search was run"):
+        toolbox.execute("query_open_erp_record_timestamps", {"kind": "part", "customer": name})
+    assert len(toolbox.client.calls) == 1 and toolbox.client.calls[0][0] == "query_contacts"
+
+
+def test_customer_search_as_entered_needs_explicit_confirmation_and_reports_scope():
+    toolbox = paired_toolbox()
+    args = {"kind": "part", "customer": "unknown", "search_customer_as_entered": True}
+    assert "Use customer text as entered" in toolbox.confirmation("query_open_erp_record_timestamps", args)[1]
+    result = json.loads(toolbox.execute("query_open_erp_record_timestamps", args))
+    assert result["edgar_customer_resolution"][0]["mode"] == "as_entered"
+    assert result["edgar_customer_resolution"][0]["registry_status"] == "not_found"
+    assert toolbox.client.calls[1][2]["customer"] == "unknown"
+
+
+def test_customer_resolution_handles_nested_filters_and_reuses_identity_for_parts():
+    toolbox = paired_toolbox()
+    args = {"filters": {"customer": "ACM", "status": "NEW"}}
+    toolbox.execute("query_open_erp_jobs", args)
+    assert toolbox.client.calls[-1][1]["filters"] == {"customer": "Acme Tooling", "status": "NEW"}
+    assert args["filters"]["customer"] == "ACM"
+    toolbox.client.calls.clear()
+    parts = {"parts": [{"customer": "ACM", "part_number": "P-1"},
+                       {"customer": "ACM", "part_number": "P-2"}]}
+    toolbox.execute("get_open_erp_crystal_ball_numbers", parts)
+    assert [call[0] for call in toolbox.client.calls] == ["query_contacts", "crystal_ball_parts"]
+    assert all(part["customer"] == "Acme Tooling" for part in toolbox.client.calls[-1][1])
+
+
+def test_customer_search_stops_when_registry_capability_is_missing():
+    toolbox = paired_toolbox()
+    toolbox.capabilities.remove("contacts.identities")
+    with pytest.raises(ToolError, match="no customer search was run"):
+        toolbox.execute("query_open_erp_record_timestamps", {"kind": "part", "customer": "ACM"})
+    assert not toolbox.client.calls
+
+
+def test_customer_literal_option_must_be_boolean_even_without_customer_filter():
+    toolbox = paired_toolbox()
+    with pytest.raises(ToolError, match="search_customer_as_entered must be a boolean"):
+        toolbox.execute("query_open_erp_record_timestamps", {
+            "kind": "part", "search_customer_as_entered": "yes",
+        })
+    assert not toolbox.client.calls
+
+
+def test_identity_only_contact_lookup_requires_advertised_capability():
+    toolbox = paired_toolbox()
+    toolbox.capabilities.remove("contacts.identities")
+    with pytest.raises(ToolError, match="no contact search was run"):
+        toolbox.execute("query_open_erp_contacts", {"name": "ACM", "identities_only": True})
+    with pytest.raises(ToolError, match="identities_only must be a boolean"):
+        toolbox.execute("query_open_erp_contacts", {"name": "ACM", "identities_only": "yes"})
+    assert not toolbox.client.calls
+    toolbox.execute("query_open_erp_contacts", {"name": "ACM"})
+    assert toolbox.client.calls == [("query_contacts", "ACM", {"kind": None, "include_inactive": False})]
+
+
+def test_identity_response_with_unexpected_contact_details_is_not_shared():
+    toolbox = paired_toolbox()
+    toolbox.client.query_contacts = lambda *_args, **_kwargs: {
+        "resolution": {"status": "resolved", "customer": "Acme Tooling"},
+        "companies": [{"company": "Acme Tooling", "contact_code": "ACM", "email": "private@example.test"}],
+    }
+    with pytest.raises(ToolError, match="invalid Contact Registry identity response; no results were shared"):
+        toolbox.execute("query_open_erp_contacts", {"name": "ACM", "identities_only": True})
+    with pytest.raises(ToolError, match="invalid Contact Registry identity response; no results were shared"):
+        toolbox.execute("query_open_erp_record_timestamps", {"kind": "part", "customer": "ACM"})
+
+
+def test_blanket_tool_requests_confirmation_and_passes_filters():
+    toolbox = paired_toolbox()
+    args = {"po_number": "B-100", "customer": "ACM", "record_offset": 0, "line_offset": 500}
+    title, message = toolbox.confirmation("query_open_erp_blankets", args)
+    assert title == "Read Open ERP blanket releases"
+    assert "Training snapshot" in message and "B-100" in message and "shared with the chat model" in message
+    assert '"remaining_unreleased": 45' in toolbox.execute("query_open_erp_blankets", args)
+    assert toolbox.client.calls == [
+        ("query_contacts", "ACM", {"kind": "customer", "include_inactive": True, "identities_only": True}),
+        ("query_blankets", "B-100", {"customer": "Acme Tooling", "record_offset": 0, "line_offset": 500}),
+    ]
+    toolbox.capabilities.remove("blankets.query")
+    with pytest.raises(ToolError, match="does not offer this capability"):
+        toolbox.execute("query_open_erp_blankets", args)
 
 
 def test_missing_capability_and_expired_session_give_readable_errors():
