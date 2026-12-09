@@ -12,6 +12,9 @@ concise voice and guidance for handling uncertainty. Select **Edgar** in
 Copilot Chat with this project open to use it; it does not change existing
 general-agent chats or replace the extension's tools and approval checks.
 
+For the proposed pricing-research tools and next session's discussion of
+per-part projections, see the [pricing research handoff](HANDOFF.md).
+
 The `#edgarBusinessData` tool also supports filtered purchase-order lines, sent
 quote follow-ups and part order history. It accepts structured filters, not SQL;
 employee and pay fields and free-text notes are not exposed by this tool.

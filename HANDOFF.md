@@ -1,0 +1,67 @@
+# Edgar handoff: researching a price hold
+
+## Start here next session
+
+Discuss whether to keep a **pricing summary and projections file for each part
+and revision**. The aim is to reopen last year's decision, see what it rested on,
+and update only what changed. This is a proposal, not a feature Edgar has today.
+
+1. Agree on one review entry: decision year and date, customer selling tier,
+   demand period, supplier quote breaks and expiry, dated cost evidence, explicit
+   assumptions, excluded costs, and the user's decision and rationale. Decide
+   where it belongs and how to preserve earlier projections alongside actuals.
+2. Replay a worked example with the user. Compare buying now versus later and
+   include a case with scrap or unsold stock. Agree on units, rounding and what
+   to show when a required input is missing before treating the formula as stable.
+3. Then discuss a small **Open ERP calculation helper**. Give it the agreed
+   inputs and return the same cost breakdown, margin and warnings to Edgar,
+   the saved projection and the printable report. Edgar can gather evidence
+   and explain differences without spending tokens redoing the arithmetic.
+
+## Running tool plan
+
+These are capabilities the workflow needs, not eight approved new tools.
+Start with existing routing, Crystal Ball, blanket/release, record navigation
+and screen-guide tools. A routing read intentionally omits costs. Before adding
+commercial reads, inspect the existing Open ERP service for permissions, file
+scope, initialization writes, dependencies, error handling and snapshot safety.
+
+| ID | Capability | What Edgar must distinguish or confirm |
+| --- | --- | --- |
+| PR-01 | Read a user-selected workbook, quote, document or screenshot. | Keep the source row or page, revision, date, currency and units. Separate a selected subtotal from a quantity break; confirm unclear figures. |
+| PR-02 | Find customer demand and selling prices by order line. | Separate quotes, bookings, due quantities, shipments and invoiced prices. State the date basis; consolidate by distinct PO for a mean order size. Do not double-count blanket releases or substitute a recent median for the mean. |
+| PR-03 | Read current and historical costs with evidence. | Flag a bought-in step with a zero or missing cost for review. Separate modeled charges, supplier prices and actual job costs. Verify a quote snapshot belongs to the part on the line. |
+| PR-04 | Research CPI and comparable market indices. | Keep the source, geography, period and publication date. Distinguish an observed index from a user-selected inflation assumption. Keep internal identifiers, prices and attachments out of public searches. |
+| PR-05 | Compare demand, purchasing and price-hold scenarios. | Keep booked demand separate from forecast demand, customer selling tiers separate from supplier buy tiers, and purchased blanks separate from saleable units. Compare total cash, unit cost, remaining stock and modeled margin. |
+| PR-06 | Identify a likely supplier from a routing abbreviation. | Cross-check registry aliases or initials against supplier expense lines for the part. Show the evidence and alternatives; an abbreviation is not a confirmed match. |
+| PR-07 | Open a supplier website in the default browser. | Prefer a verified saved website; otherwise search by supplier name only. Show the exact HTTPS address for the user to select before opening a new window. Saving a site is a separate write. No login, upload or order. |
+| PR-08 | Propose a purchased-component cost correction. | Preview source, package price, package count, assembly quantity and configured markup. Reject stale proposals. The user reviews and saves in Part Builder; Edgar does not apply the change. |
+
+### When a historical cost can be called an actual
+
+Follow the invoice line to its exact customer PO line, inspection workbook and
+registered material certificate. Then look for a receiving line or packing slip
+that ties that lot to the company's own supplier order and expense line. **Stop
+at the last verified link.** Several jobs can share a certificate, and a PO on
+the certificate can belong to the supplier's supplier. Without the receiving
+link, a part-matched expense is historical part pricing, not proof of what that
+job cost. Identify the missing document instead of guessing.
+
+### Calculation and output checks
+
+- Start with the price at the customer order tier the user selected. A larger
+  supplier batch changes the cost basis, not the customer's selling tier.
+- Show which costs are still exposed to inflation. Do not inflate a fixed
+  purchase again. Distinguish raw supplier cost from a Part Builder markup.
+- Modeled margin = `(selling price - modeled unit cost) / selling price`.
+  Compare margins in percentage points. Never count scrapped or unsold blanks
+  as sales. Missing freight, setup or inspection costs stay visible.
+- Offer a concise one-page PDF named `<part number> price analysis <year>.pdf`.
+  Preview the destination in the verified revision folder, outside `DRAWINGS`
+  so the report is not listed as a manufacturing drawing. Confirm replacement.
+- Record the user's decision separately from the estimate. A decision to hold
+  is not an edit to a price, a supplier order or a message to the customer.
+
+The full worked example and supporting commercial records belong in private
+storage, not this repository. No new runtime capability or permission is granted
+by this handoff.
