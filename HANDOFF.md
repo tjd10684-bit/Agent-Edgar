@@ -65,3 +65,30 @@ job cost. Identify the missing document instead of guessing.
 The full worked example and supporting commercial records belong in private
 storage, not this repository. No new runtime capability or permission is granted
 by this handoff.
+
+## Future upgrade: voice activation for desktop Edgar
+
+This is a research item, not an approved implementation. The desired flow is to
+say "Hey Edgar" (or the equivalent of Voice Access's "Switch to Edgar"), bring
+the existing Edgar window forward, focus its message box, dictate a question,
+review the text, and send it. Keep tool approvals as deliberate user clicks.
+
+- First test Windows Voice Access with a microphone. Its wake phrase is fixed
+  ("Voice access wake up"); once listening, test its built-in app-switch command
+  and whether it can reliably focus Edgar's Tk text box. It supports offline
+  recognition after the language files are installed.
+- If Voice Access cannot focus the text box, evaluate a small external Windows
+  helper such as AutoHotkey to activate the existing Edgar window and focus the
+  entry. Do not launch a second Edgar instance.
+- If a custom wake phrase is needed without Voice Access, evaluate Dragonfly
+  with Windows Speech Recognition or Vosk (Apache-2.0 model) for a local,
+  limited command grammar. Confirm microphone behavior, false activations,
+  focus reliability, privacy, and dependency licenses before choosing.
+- Do not use openWakeWord's pre-trained models or standard custom-training
+  dataset for business use without checking commercial permission: its code is
+  Apache-2.0, but those assets are CC BY-NC-SA 4.0. Ask the author about a
+  commercial license or choose assets with compatible licenses.
+
+No microphone-based test has been completed. Keep voice activation off by
+default if implemented, and never let wake detection itself submit a message
+or approve an Open ERP action.
