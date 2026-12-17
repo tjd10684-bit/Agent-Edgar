@@ -139,6 +139,19 @@ the one Edgar should use. Contacts need Contact Registry permission, and PDFs
 need Quote Builder or Invoicing permission. If a PDF hasn't been generated yet,
 generate it in Open ERP first.
 
+If you ask Edgar for a file from a saved part, PO, job or customer, such as a
+drawing, CNC program, inspection plan or traveler, `#edgarListDocuments` lists
+the files in that record's document folder: names, dates and sizes only.
+`#edgarOpenDocument` then opens the one you choose with the program Windows uses
+for that file type, after you approve that exact file. Edgar never sees what's
+inside. Only document types such as PDFs, Office files, text files, pictures,
+saved emails, drawings and CNC programs can be opened; programs, scripts and
+shortcuts can't. Folders that belong to another record, such as a part's job
+folders, are left out so you can ask about that record instead. Open ERP never
+creates a folder for this; a record whose **Documents** window has never been
+opened may not have one yet. Each kind needs that builder's permission: Part
+Builder, PO Builder, Job Builder or Contact Registry.
+
 ## Try it
 
 1. Install Python 3 and make `python` available on Windows' PATH. Install VS Code
@@ -215,9 +228,10 @@ models. Part-opening requests are handed back to Open ERP's UI thread and use it
 navigation/unsaved-changes flow.
 It does not run migrations or expose arbitrary SQL. Timestamp results omit
 prices, amounts, pay, session notes and file paths; permitted Time Tracker
-results include employee names and session times. Only `#edgarDocument` returns a
-saved PDF's file path. Open ERP checks each module's permission (Master Schedule,
-Job Traveler for component jobs, Part Builder, Material Planner, Contact Registry,
+results include employee names and session times. Only `#edgarDocument`,
+`#edgarListDocuments` and `#edgarOpenDocument` return file paths, and none of
+them return file contents. Open ERP checks each module's permission (Master Schedule,
+Job Traveler for component jobs, Part Builder, PO Builder, Material Planner, Contact Registry,
 Quote Builder or Invoicing). The endpoint only listens on
 `127.0.0.1`; pairing lasts 10 minutes and the client session expires after 30 minutes
 idle. Open ERP must have prepared Master Schedule's tables through its normal workflow.
@@ -260,9 +274,10 @@ start the desktop window directly and use **Connect...** instead.
 - Tool names, descriptions and schemas come from `package.json`, the personality
   from `.github\agents\edgar.agent.md` and the screen guide from `guide\`.
 - The window supports the screen guide, jobs, blanket reconciliation, record timestamps, part steps, contacts,
-  ordered-together groups and Crystal Ball numbers, and showing modules,
-  records, parts and Crystal Ball filters. Step edits, Material Planner lines,
-  saved PDFs, Gmail drafts and supplier pages are still VS Code only.
+  ordered-together groups and Crystal Ball numbers, showing modules,
+  records, parts and Crystal Ball filters, and listing and opening files in
+  record folders. Step edits, Material Planner lines, showing saved quote and
+  invoice PDFs in File Explorer, Gmail drafts and supplier pages are still VS Code only.
 - The Copilot runtime keeps chat logs, including tool results, under
   `%LOCALAPPDATA%\Edgar\copilot`.
 

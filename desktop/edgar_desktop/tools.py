@@ -54,10 +54,12 @@ DESKTOP_NOTE = """
 
 You are running in the Edgar desktop window docked beside Open ERP, not in VS Code.
 Here you can read jobs, blanket releases, record timestamps, part steps, contacts, ordered-together
-groups and Crystal Ball numbers, read the screen guide, and show modules, records,
-parts and Crystal Ball filters in Open ERP. Every Open ERP tool asks the user
-first. Step edits, Material Planner lines, saved PDFs, Gmail drafts and supplier pages aren't
-available in this window yet; for those, say so and suggest Edgar in VS Code.
+groups and Crystal Ball numbers, read the screen guide, show modules, records,
+parts and Crystal Ball filters in Open ERP, and list and open the files in a saved part, PO, job
+or customer's document folder. Every Open ERP tool asks the user
+first. Step edits, Material Planner lines, saved quote and invoice PDFs in File Explorer, Gmail
+drafts and supplier pages aren't available in this window yet; for those, say so and suggest
+Edgar in VS Code.
 """
 
 
@@ -93,6 +95,32 @@ def describe_record(args: dict) -> str:
     details = [detail for detail in details if detail]
     suffix = f" ({', '.join(details)})" if details else ""
     return f"{kind} {args.get('number') or '(unnumbered)'}{suffix} in {builder.get(args.get('kind'), 'its builder')}"
+
+
+DOCUMENT_FOLDER_KEYS = (
+    "build_ref", "number", "customer", "release_number", "line_number", "part_number", "revision", "record_ref", "job_ref",
+)
+
+
+def describe_document_folder(args: dict) -> str:
+    kind = args.get("kind")
+    if kind == "customer":
+        return f"customer {args.get('customer')}"
+    if kind == "part":
+        return f"part {args.get('part_number')} revision {args.get('revision') or '(blank)'} for {args.get('customer')}"
+    details = [
+        args.get("customer") and f"customer {args['customer']}",
+        args.get("release_number") and f"release {args['release_number']}",
+        args.get("line_number") and f"line {args['line_number']}",
+        args.get("part_number") and f"part {args['part_number']}",
+        isinstance(args.get("revision"), str) and f"revision {args['revision'] or '(blank)'}",
+    ]
+    details = [detail for detail in details if detail]
+    suffix = f" ({', '.join(details)})" if details else ""
+    if kind == "job":
+        job = f"job {args['job_ref']}" if args.get("job_ref") else "the job"
+        return f"{job} on PO {args.get('number')}{suffix}"
+    return f"PO {args.get('number')}{suffix}"
 
 
 def read_screen_guide(module: str, root: Path = REPO_ROOT) -> str:
@@ -297,6 +325,30 @@ SPECS: tuple[ToolSpec, ...] = (
         run=lambda client, a: client.show_crystal_ball_parts(
             _crystal_ball_parts(a, blank_revision=True), label=a.get("label") or None,
         ),
+    ),
+    ToolSpec(
+        name="list_open_erp_documents",
+        activity="Listing the record's documents in Open ERP",
+        capability="documents.list",
+        title="List files in an Open ERP record's folder",
+        confirm=_read(lambda a: (
+            f"the file names, dates and sizes in the document folder of {describe_document_folder(a)}"
+            + (f", subfolder {a['subfolder']}" if a.get("subfolder") else "")
+        )),
+        run=lambda client, a: client.list_documents(
+            a.get("kind"), **_pick(a, (*DOCUMENT_FOLDER_KEYS, "subfolder")),
+        ),
+    ),
+    ToolSpec(
+        name="open_open_erp_document",
+        activity="Opening the file from Open ERP",
+        capability="documents.open",
+        title="Open a file from an Open ERP record's folder",
+        confirm=lambda a, database: (
+            f"In {database}, open {a.get('path')} from the document folder of {describe_document_folder(a)} "
+            "with this computer's default program for that file type? Edgar doesn't see the file's contents."
+        ),
+        run=lambda client, a: client.open_document(a.get("kind"), a.get("path"), **_pick(a, DOCUMENT_FOLDER_KEYS)),
     ),
 )
 SPECS_BY_NAME = {spec.name: spec for spec in SPECS}

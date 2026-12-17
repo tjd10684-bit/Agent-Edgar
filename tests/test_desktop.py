@@ -38,7 +38,7 @@ class FakeClient:
             "database_name": "Training snapshot",
             "capabilities": [
                 "jobs.query", "blankets.query", "parts.open", "records.timestamps", "records.open",
-                "contacts.query", "contacts.identities", "crystal_ball.parts",
+                "contacts.query", "contacts.identities", "crystal_ball.parts", "documents.list", "documents.open",
             ],
         }
 
@@ -75,6 +75,16 @@ class FakeClient:
         sdk_call("open_record", kind, number, **kwargs)
         self.calls.append(("open_record", kind, number, kwargs))
         return {"opened": True}
+
+    def list_documents(self, kind, **kwargs):
+        sdk_call("list_documents", kind, **kwargs)
+        self.calls.append(("list_documents", kind, kwargs))
+        return {"folder_found": True, "files": [{"path": "DRAWINGS/A1.pdf", "openable": True}]}
+
+    def open_document(self, kind, path, **kwargs):
+        sdk_call("open_document", kind, path, **kwargs)
+        self.calls.append(("open_document", kind, path, kwargs))
+        return {"opened": True, "path": path}
 
     def query_jobs(self, **kwargs):
         sdk_call("query_jobs", **kwargs)
@@ -151,6 +161,30 @@ def test_timestamp_tool_confirms_read_and_can_open_the_selected_record():
     assert "quote (unnumbered)" in toolbox.confirmation(
         "open_open_erp_record", {"kind": "quote", "number": "", "record_ref": "draft-1"},
     )[1]
+
+
+def test_document_tools_name_the_record_and_file_and_send_only_folder_fields():
+    toolbox = paired_toolbox()
+    listing = {"kind": "job", "number": "9002", "job_ref": "job-1", "subfolder": "SCANS", "path": "x", "extra": "y"}
+    title, message = toolbox.confirmation("list_open_erp_documents", listing)
+    assert title == "List files in an Open ERP record's folder"
+    assert "document folder of job job-1 on PO 9002, subfolder SCANS from Training snapshot" in message
+    assert "shared with the chat model" in message
+    assert '"openable": true' in toolbox.execute("list_open_erp_documents", listing)
+    part = {"kind": "part", "build_ref": "b1", "part_number": "A1", "revision": "", "customer": "ACME",
+            "path": "DRAWINGS/A1.pdf", "subfolder": "DRAWINGS"}
+    title, message = toolbox.confirmation("open_open_erp_document", part)
+    assert title == "Open a file from an Open ERP record's folder"
+    assert message.startswith(
+        "In Training snapshot, open DRAWINGS/A1.pdf from the document folder of part A1 revision (blank) for ACME "
+        "with this computer's default program"
+    )
+    assert '"opened": true' in toolbox.execute("open_open_erp_document", part)
+    assert toolbox.client.calls == [
+        ("list_documents", "job", {"number": "9002", "job_ref": "job-1", "subfolder": "SCANS"}),
+        ("open_document", "part", "DRAWINGS/A1.pdf",
+         {"build_ref": "b1", "part_number": "A1", "revision": "", "customer": "ACME"}),
+    ]
 
 
 def test_customer_code_is_resolved_before_counting_saved_parts():

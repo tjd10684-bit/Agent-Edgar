@@ -28,6 +28,8 @@
     "onLanguageModelTool:add_open_erp_material_plan_lines",
     "onLanguageModelTool:query_open_erp_contacts",
     "onLanguageModelTool:show_open_erp_document",
+    "onLanguageModelTool:list_open_erp_documents",
+    "onLanguageModelTool:open_open_erp_document",
     "onLanguageModelTool:draft_email_in_gmail",
     "onCommand:edgar.connectOpenErpAgentApi",
     "onCommand:edgar.disconnectOpenErpAgentApi"
@@ -547,6 +549,68 @@
             "customer": { "type": "string", "maxLength": 200, "description": "Customer name, when known." }
           },
           "required": ["kind", "number"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "list_open_erp_documents",
+        "displayName": "List files in an Open ERP record's folder",
+        "toolReferenceName": "edgarListDocuments",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(folder-opened)",
+        "userDescription": "List the drawings, programs and other files in a saved part, PO, job or customer's document folder.",
+        "modelDescription": "Use when the user wants a file from a saved record's document folder, such as a part's drawing, CNC program or inspection plan, a PO's paperwork, a job's files or a customer's quotes and invoices, or asks what files a record has. kind part needs build_ref, part_number, revision and customer exactly as returned together by #edgarPartOperations (a part record_ref from #edgarRecordTimestamps also works as build_ref with those fields). kind po takes number and optionally customer, release_number or a po record_ref from #edgarRecordTimestamps. kind job takes number and optionally customer, release_number, line_number, part_number and revision to pick one standard or release PO line; or, for an exact job (including component jobs), job_ref with number, where job_ref is a job record_ref from #edgarRecordTimestamps or a job_ref Open ERP listed. kind customer takes only customer, the exact Contact Registry name or contact code; check it with #edgarContacts identities_only first if unsure. Pass subfolder (a folder from the listed paths, such as DRAWINGS) to list only that folder. Folders that belong to another record, such as a part's job folders or a customer's part and PO folders, are not listed; other_record_folders names them, so list that record instead. If Open ERP says the request matches several records or jobs, ask the user which one using the listed choices; never guess. folder_found:false means the record has no folder yet; truncated:true means more files exist, so list a subfolder. You only get names, dates and sizes, never what is inside a file. To open a file, use #edgarOpenDocument with its path exactly as listed.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["part", "po", "job", "customer"],
+              "description": "part (a Part Builder build's folder: drawings, programs, inspection plan), po (a customer PO's folder), job (a job's folder) or customer (a Contact Registry company's folder, with its quotes and invoices)."
+            },
+            "build_ref": { "type": "string", "minLength": 1, "maxLength": 200, "description": "part only: build_ref from #edgarPartOperations." },
+            "number": { "type": "string", "maxLength": 200, "description": "po or job: the PO number; a release goes by its blanket's number." },
+            "customer": { "type": "string", "maxLength": 200, "description": "part: exactly as returned with build_ref. po or job: optional customer name. customer: the exact Contact Registry company name or contact code." },
+            "release_number": { "type": "integer", "minimum": 1, "description": "po or job: the release of a blanket PO." },
+            "line_number": { "type": "integer", "minimum": 1, "description": "job only, without job_ref: the PO line number, starting at 1." },
+            "part_number": { "type": "string", "maxLength": 200, "description": "part: exactly as returned with build_ref. job: the line's part number." },
+            "revision": { "type": "string", "maxLength": 200, "description": "part: exactly as returned with build_ref. job: the line's revision." },
+            "record_ref": { "type": "string", "minLength": 1, "maxLength": 200, "description": "po only: a po record_ref from #edgarRecordTimestamps." },
+            "job_ref": { "type": "string", "minLength": 1, "maxLength": 200, "description": "job only: the exact job, from a job record_ref in #edgarRecordTimestamps or a job_ref Open ERP listed; pass with number." },
+            "subfolder": { "type": "string", "maxLength": 400, "description": "Optional folder inside the record's folder, written as in the listed paths, for example DRAWINGS." }
+          },
+          "required": ["kind"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "open_open_erp_document",
+        "displayName": "Open a file from an Open ERP record's folder",
+        "toolReferenceName": "edgarOpenDocument",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(go-to-file)",
+        "userDescription": "Open a drawing, program, spreadsheet, picture or other document from a saved record's folder in its default program.",
+        "modelDescription": "Use when the user asks to open, view or pull up a file from a saved part, PO, job or customer's document folder. First list the folder with #edgarListDocuments in this conversation, then pass the same kind and record fields and the file's path exactly as listed; only files marked openable can be opened. If several files could be meant, ask which one. Open ERP opens the file with the program this computer uses for that file type, after the user approves. Programs, scripts and other unlisted file types are refused. You never see what is inside the file, so don't describe its contents; tell the user it is open on their screen. If Open ERP refuses, tell the user what it said; never retry with a guessed path.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["part", "po", "job", "customer"],
+              "description": "The same kind used to list the folder."
+            },
+            "path": { "type": "string", "minLength": 1, "maxLength": 400, "description": "The file's path exactly as listed by #edgarListDocuments." },
+            "build_ref": { "type": "string", "minLength": 1, "maxLength": 200, "description": "part only: as used to list the folder." },
+            "number": { "type": "string", "maxLength": 200, "description": "po or job: as used to list the folder." },
+            "customer": { "type": "string", "maxLength": 200, "description": "As used to list the folder." },
+            "release_number": { "type": "integer", "minimum": 1, "description": "po or job: as used to list the folder." },
+            "line_number": { "type": "integer", "minimum": 1, "description": "job only: as used to list the folder." },
+            "part_number": { "type": "string", "maxLength": 200, "description": "part or job: as used to list the folder." },
+            "revision": { "type": "string", "maxLength": 200, "description": "part or job: as used to list the folder." },
+            "record_ref": { "type": "string", "minLength": 1, "maxLength": 200, "description": "po only: as used to list the folder." },
+            "job_ref": { "type": "string", "minLength": 1, "maxLength": 200, "description": "job only: as used to list the folder." }
+          },
+          "required": ["kind", "path"],
           "additionalProperties": false
         }
       },

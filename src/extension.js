@@ -229,6 +229,40 @@ function describeOpenErpRecord(input) {
         `in ${builder[input.kind] || 'its builder'}`;
 }
 
+function describeDocumentFolder(input) {
+    if (input.kind === 'customer') {
+        return `customer ${input.customer}`;
+    }
+    if (input.kind === 'part') {
+        return `part ${input.part_number} revision ${input.revision || '(blank)'} for ${input.customer}`;
+    }
+    const details = [
+        input.customer && `customer ${input.customer}`,
+        input.release_number && `release ${input.release_number}`,
+        input.line_number && `line ${input.line_number}`,
+        input.part_number && `part ${input.part_number}`,
+        typeof input.revision === 'string' && `revision ${input.revision || '(blank)'}`
+    ].filter(Boolean);
+    const record = input.kind === 'job'
+        ? `${input.job_ref ? `job ${input.job_ref}` : 'the job'} on PO ${input.number}`
+        : `PO ${input.number}`;
+    return `${record}${details.length ? ` (${details.join(', ')})` : ''}`;
+}
+
+const documentFolderKeys = [
+    'build_ref', 'number', 'customer', 'release_number', 'line_number', 'part_number', 'revision', 'record_ref', 'job_ref'
+];
+
+function documentFolderPayload(input, extraKey) {
+    const body = { kind: input.kind };
+    for (const key of [...documentFolderKeys, extraKey]) {
+        if (input[key] !== undefined && input[key] !== null) {
+            body[key] = input[key];
+        }
+    }
+    return body;
+}
+
 const openErpModuleLabels = {
     part_builder: 'Part Builder',
     quote_builder: 'Quote Builder',
@@ -928,6 +962,30 @@ function activate(context) {
                 }
                 return body;
             }
+        }),
+        registerAgentApiTool(context, {
+            name: 'list_open_erp_documents',
+            route: '/v1/documents/list',
+            capability: 'documents.list',
+            title: "List files in an Open ERP record's folder",
+            invocationMessage: "Listing the record's documents in Open ERP",
+            timeoutMs: 130000,
+            describe: (input) => `the file names, dates and sizes in the document folder of ${describeDocumentFolder(input)}` +
+                `${input.subfolder ? `, subfolder ${input.subfolder}` : ''}`,
+            payload: (input) => documentFolderPayload(input, 'subfolder')
+        }),
+        registerAgentApiTool(context, {
+            name: 'open_open_erp_document',
+            route: '/v1/documents/open',
+            capability: 'documents.open',
+            title: "Open a file from an Open ERP record's folder",
+            invocationMessage: 'Opening the file from Open ERP',
+            timeoutMs: 130000,
+            confirmationMessage: (input, database) =>
+                `In ${database}, open ${input.path} from the document folder of ${describeDocumentFolder(input)} ` +
+                "with this computer's default program for that file type? Edgar doesn't see the file's contents.",
+            describe: (input) => `Open ${input.path}`,
+            payload: (input) => documentFolderPayload(input, 'path')
         }),
         vscode.lm.registerTool('draft_email_in_gmail', {
             prepareInvocation(options) {

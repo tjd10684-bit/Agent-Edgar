@@ -84,6 +84,8 @@ const originalFetch = global.fetch;
 let editStepBody;
 let planBody;
 let documentBody;
+let documentListBody;
+let documentOpenBody;
 let moduleBody;
 let recordBody;
 let timestampsBody;
@@ -140,6 +142,12 @@ global.fetch = async (url, options) => {
     if (route === '/v1/documents/show') {
         documentBody = JSON.parse(options.body);
     }
+    if (route === '/v1/documents/list') {
+        documentListBody = JSON.parse(options.body);
+    }
+    if (route === '/v1/documents/open') {
+        documentOpenBody = JSON.parse(options.body);
+    }
     const result = route === '/v1/pair'
         ? {
             api_version: '1',
@@ -148,7 +156,7 @@ global.fetch = async (url, options) => {
             capabilities: [
                 'jobs.query', 'blankets.query', 'parts.operations', 'parts.open', 'parts.edit_step', 'material_plans.add_lines',
                 'contacts.query', 'contacts.identities', 'documents.show', 'modules.open', 'records.open', 'records.timestamps',
-                'parts.ordered_together', 'crystal_ball.show_parts', 'crystal_ball.parts'
+                'parts.ordered_together', 'crystal_ball.show_parts', 'crystal_ball.parts', 'documents.list', 'documents.open'
             ]
         }
         : route === '/v1/crystal-ball/parts'
@@ -190,6 +198,10 @@ global.fetch = async (url, options) => {
                 : { companies: [{ company: 'Fictional Customer', email: 'buyer@example.com', contacts: [] }], total: 1 }
             : route === '/v1/documents/show'
                 ? { found: true, shown_in_file_explorer: true, file_name: 'QUOTE Q-1.pdf' }
+        : route === '/v1/documents/list'
+            ? { folder_found: true, files: [{ path: 'SCANS/first article.jpg', openable: true }], other_record_folders: [] }
+        : route === '/v1/documents/open'
+            ? { opened: true, file_name: 'PART-A.pdf', path: 'DRAWINGS/PART-A.pdf' }
         : route === '/v1/jobs/query'
             ? { api_version: '1', records: [{ part_number: 'PART-A' }], total: 1, truncated: false }
             : route === '/v1/parts/operations'
@@ -442,6 +454,23 @@ const smokePromise = (async () => {
         /saved quote Q-1 for Fictional Customer.*File Explorer/);
     assert.strictEqual(JSON.parse((await documentTool.invoke({ input: documentInput }, token)).content[0].value).found, true);
     assert.deepStrictEqual(documentBody, documentInput);
+    const listTool = tools.list_open_erp_documents;
+    const listInput = { kind: 'job', number: '9002', job_ref: 'job-1', customer: 'Fictional Customer', subfolder: 'SCANS' };
+    assert.match(listTool.prepareInvocation({ input: listInput }).confirmationMessages.message.value,
+        /^Read the file names, dates and sizes in the document folder of job job-1 on PO 9002 \(customer Fictional Customer\), subfolder SCANS from .*shared with the chat model\.$/);
+    const listResult = JSON.parse((await listTool.invoke({ input: listInput }, token)).content[0].value);
+    assert.strictEqual(listResult.files[0].openable, true);
+    assert.deepStrictEqual(documentListBody, listInput);
+    const openDocumentTool = tools.open_open_erp_document;
+    const openDocumentInput = {
+        kind: 'part', build_ref: 'build-1', part_number: 'PART-A', revision: '', customer: 'Fictional Customer',
+        path: 'DRAWINGS/PART-A.pdf', line_number: null
+    };
+    assert.match(openDocumentTool.prepareInvocation({ input: openDocumentInput }).confirmationMessages.message.value,
+        /open DRAWINGS\/PART-A\.pdf from the document folder of part PART-A revision \(blank\) for Fictional Customer with this computer's default program/);
+    assert.strictEqual(JSON.parse((await openDocumentTool.invoke({ input: openDocumentInput }, token)).content[0].value).opened, true);
+    const { line_number: _unused, ...sentDocumentInput } = openDocumentInput;
+    assert.deepStrictEqual(documentOpenBody, sentDocumentInput);
     await commands['edgar.disconnectOpenErpAgentApi']();
     assert.strictEqual(secrets.has('edgar.agentApiToken'), false);
 
