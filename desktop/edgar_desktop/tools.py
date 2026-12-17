@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import webbrowser
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, MutableMapping
+from urllib.parse import quote, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # Open ERP's Database > Start Assistant hands these to the program it launches.
@@ -53,13 +56,13 @@ DESKTOP_NOTE = """
 # This window
 
 You are running in the Edgar desktop window docked beside Open ERP, not in VS Code.
-Here you can read jobs, blanket releases, record timestamps, part steps, contacts, ordered-together
+Here you can read jobs, blanket releases, saved PO materials, record timestamps, part steps, contacts, ordered-together
 groups and Crystal Ball numbers, read the screen guide, show modules, records,
 parts and Crystal Ball filters in Open ERP, and list and open the files in a saved part, PO, job
 or customer's document folder. Every Open ERP tool asks the user
-first. Step edits, Material Planner lines, saved quote and invoice PDFs in File Explorer, Gmail
-drafts and supplier pages aren't available in this window yet; for those, say so and suggest
-Edgar in VS Code.
+first. You can also open supported supplier pages after confirmation, but cannot read them or add items to a cart.
+Step edits, Material Planner lines, saved quote and invoice PDFs in File Explorer, and Gmail
+drafts aren't available in this window yet; for those, say so and suggest Edgar in VS Code.
 """
 
 
@@ -188,10 +191,35 @@ def _show_parts_confirmation(a: dict, database: str) -> str:
     )
 
 
+def _supplier_page(args: dict, root: Path) -> dict:
+    supplier = args.get("supplier")
+    part = args.get("supplier_part")
+    if not isinstance(part, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,63}", part.strip()):
+        raise ToolError("Use one supplier catalog part number, without lengths or prices.")
+    manifest = json.loads((root / "package.json").read_text(encoding="utf-8"))
+    links = manifest["contributes"]["configuration"]["properties"]["edgar.supplierLinks"]["default"]
+    key = next((name for name in links if isinstance(supplier, str)
+                and name.casefold() == supplier.strip().casefold()), None)
+    if key is None:
+        raise ToolError(f"Desktop Edgar can open only these suppliers: {', '.join(links)}.")
+    part = part.strip()
+    template = links[key]
+    target = urlsplit(template)
+    if target.scheme != "https" or not target.hostname or target.username is not None \
+            or "{part}" in target.netloc or "{part}" not in template:
+        raise ToolError(f"The built-in supplier website for {key} is invalid.")
+    return {"supplier": key, "supplier_part": part, "url": template.replace("{part}", quote(part, safe=""))}
+
+
 SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="get_open_erp_screen_guide",
         activity="Reading the screen guide",
+    ),
+    ToolSpec(
+        name="open_supplier_part_page",
+        activity="Opening a supplier's catalog page",
+        title="Open supplier website",
     ),
     ToolSpec(
         name="query_open_erp_jobs",
@@ -210,6 +238,19 @@ SPECS: tuple[ToolSpec, ...] = (
         confirm=_read(lambda a: f"blanket releases and quantities (search: {json.dumps(a)})"),
         run=lambda client, a: client.query_blankets(
             a.get("po_number"), **_pick(a, ("customer", "record_offset", "line_offset")),
+        ),
+        customer_scope="customer",
+    ),
+    ToolSpec(
+        name="query_open_erp_order_materials",
+        activity="Reading saved PO lines and Part Builder materials",
+        capability="orders.materials",
+        title="Read Open ERP PO materials",
+        confirm=_read(lambda a: f"saved lines and recorded materials for PO {json.dumps(a.get('number'))}"
+                      + (f", release {a['release_number']}" if a.get("release_number") else "")
+                      + (f", customer {a['customer']}" if a.get("customer") else "")),
+        run=lambda client, a: client.query_order_materials(
+            a.get("number"), **_pick(a, ("customer", "release_number", "offset")),
         ),
         customer_scope="customer",
     ),
@@ -494,6 +535,9 @@ class Toolbox:
     def confirmation(self, name: str, args: dict) -> tuple[str, str] | None:
         """The (title, message) to ask before running a tool, or None when it needs no confirmation."""
         spec = SPECS_BY_NAME.get(name)
+        if name == "open_supplier_part_page":
+            page = _supplier_page(args, self._root)
+            return spec.title, f"Open {page['url']} in your default browser? Nothing will be added to your cart."
         if spec is None or spec.confirm is None:
             return None
         args = args if isinstance(args, dict) else {}
@@ -514,6 +558,15 @@ class Toolbox:
         if spec is None:
             raise ToolError(f"Edgar's desktop window has no tool named {name}.")
         args = args if isinstance(args, dict) else {}
+        if name == "open_supplier_part_page":
+            page = _supplier_page(args, self._root)
+            try:
+                opened = webbrowser.open_new_tab(page["url"])
+            except (OSError, webbrowser.Error) as error:
+                raise ToolError(f"Couldn't open the default browser: {error}") from error
+            if not opened:
+                raise ToolError("The default browser did not open the supplier page.")
+            return json.dumps({"opened": True, **page})
         if spec.capability is None:
             return read_screen_guide(args.get("module"), self._root)
         if self.client is None:

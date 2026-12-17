@@ -91,6 +91,7 @@ let recordBody;
 let timestampsBody;
 let jobsBody;
 let blanketsBody;
+let materialsBody;
 let togetherBody;
 let crystalBallBody;
 let numbersBody;
@@ -133,6 +134,10 @@ global.fetch = async (url, options) => {
     if (route === '/v1/blankets/query') {
         blanketsBody = JSON.parse(options.body);
     }
+    if (route === '/v1/orders/materials') {
+        materialsBody = JSON.parse(options.body);
+        assert.strictEqual(options.headers.Authorization, 'Bearer paired-token');
+    }
     if (route === '/v1/parts/edit-step') {
         editStepBody = JSON.parse(options.body);
     }
@@ -156,6 +161,7 @@ global.fetch = async (url, options) => {
             capabilities: [
                 'jobs.query', 'blankets.query', 'parts.operations', 'parts.open', 'parts.edit_step', 'material_plans.add_lines',
                 'contacts.query', 'contacts.identities', 'documents.show', 'modules.open', 'records.open', 'records.timestamps',
+                'orders.materials',
                 'parts.ordered_together', 'crystal_ball.show_parts', 'crystal_ball.parts', 'documents.list', 'documents.open'
             ]
         }
@@ -172,6 +178,8 @@ global.fetch = async (url, options) => {
             ? { kind: 'job', module: 'Job Builder', number: '9001', line_number: 2, opened: true }
         : route === '/v1/blankets/query'
             ? { records: [{ part_number: 'PART-A', remaining_unreleased: 45 }], total: 1 }
+        : route === '/v1/orders/materials'
+            ? { lines: [{ part_number: 'PART-A', quantity: 3 }], total: 1 }
         : route === '/v1/records/timestamps'
             ? timestampsBody.kind === 'part'
                 ? { records: [], total: timestampsBody.customer === 'Acme Tooling' ? 2 : 0 }
@@ -307,6 +315,14 @@ const smokePromise = (async () => {
     const recordResult = await recordTool.invoke({ input: recordInput }, token);
     assert.strictEqual(JSON.parse(recordResult.content[0].value).opened, true);
     assert.deepStrictEqual(recordBody, recordInput);
+    const materialsTool = tools.query_open_erp_order_materials;
+    const materialsInput = { number: 'PO-10', customer: 'ACM', release_number: 2, offset: 0 };
+    assert.match(materialsTool.prepareInvocation({ input: materialsInput }).confirmationMessages.message.value,
+        /PO-10.*release 2.*Contact Registry/);
+    const materialsResult = await materialsTool.invoke({ input: materialsInput }, token);
+    assert.deepStrictEqual(materialsBody, { ...materialsInput, customer: 'Acme Tooling' });
+    assert.strictEqual(JSON.parse(materialsResult.content[0].value).lines[0].quantity, 3);
+
     const timestampsTool = tools.query_open_erp_record_timestamps;
     const timestampsInput = { kind: 'quote', timestamp: 'created_at', last_days: 5, revision: '', limit: null };
     const timestampsConfirmation = timestampsTool.prepareInvocation({ input: timestampsInput })

@@ -108,13 +108,22 @@ with the proposal. You review, adjust or cancel it there. Edgar never saves: the
 change stays unsaved until you click **Save** in Part Builder. Prices and line
 charges can't be changed, and steps can't be added, removed or moved.
 
-If you ask Edgar to look up a supplier part from a step, such as the stock note
+Ask Edgar to list the materials on a PO. It reads all saved lines, including
+closed lines, and shows the stock and material purchasing steps currently
+recorded in Part Builder. This isn't verified historical usage or a full BOM.
+Specify the release if you want a particular blanket release.
+
+If you ask Edgar to open a supplier part recorded on a PO line or in a step, such as the stock note
 `MMC 9083K47 >> 6FT >> 159.00`, `#edgarSupplierPart` opens that supplier's page for
 the part number in your default web browser after you confirm the web address.
-Edgar only opens suppliers listed in the **Edgar: Supplier Links** setting
+In VS Code, Edgar only opens suppliers listed in the **Edgar: Supplier Links** setting
 (`edgar.supplierLinks`). Each entry maps the name or code used in Open ERP notes to
 an `https://` address containing `{part}`; McMaster-Carr (`MMC`) is included by
-default. Edgar can't read the page or place orders.
+default and also works in desktop Edgar. Edgar skips lines without a clear supplier
+and catalog number; it can't read the page, add to your cart, or place orders.
+The PO materials lookup recognizes a McMaster-Carr catalog number on a purchase
+step or in the note immediately after it, without including the note's lengths
+or prices in the catalog reference.
 
 If you ask Edgar to put open order lines into the Material Planner,
 `#edgarMaterialPlan` adds them to this week's plan, named like
@@ -273,11 +282,11 @@ start the desktop window directly and use **Connect...** instead.
   or file access. Each Open ERP tool asks **Yes/No** first.
 - Tool names, descriptions and schemas come from `package.json`, the personality
   from `.github\agents\edgar.agent.md` and the screen guide from `guide\`.
-- The window supports the screen guide, jobs, blanket reconciliation, record timestamps, part steps, contacts,
+- The window supports the screen guide, jobs, PO materials, blanket reconciliation, record timestamps, part steps, contacts,
   ordered-together groups and Crystal Ball numbers, showing modules,
   records, parts and Crystal Ball filters, and listing and opening files in
   record folders. Step edits, Material Planner lines, showing saved quote and
-  invoice PDFs in File Explorer, Gmail drafts and supplier pages are still VS Code only.
+  invoice PDFs in File Explorer and Gmail drafts are still VS Code only.
 - The Copilot runtime keeps chat logs, including tool results, under
   `%LOCALAPPDATA%\Edgar\copilot`.
 

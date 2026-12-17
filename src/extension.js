@@ -674,6 +674,23 @@ function activate(context) {
             })
         }),
         registerAgentApiTool(context, {
+            name: 'query_open_erp_order_materials',
+            route: '/v1/orders/materials',
+            capability: 'orders.materials',
+            title: 'Read Open ERP PO materials',
+            invocationMessage: 'Reading saved PO lines and Part Builder materials',
+            customerScope: 'customer',
+            describe: (input) => `saved lines and recorded materials for PO ${input.number}` +
+                (input.release_number ? `, release ${input.release_number}` : '') +
+                (input.customer ? `, customer ${input.customer}` : ''),
+            payload: (input) => ({
+                number: input.number,
+                ...(typeof input.customer === 'string' ? { customer: input.customer } : {}),
+                ...(input.release_number != null ? { release_number: input.release_number } : {}),
+                ...(input.offset != null ? { offset: input.offset } : {})
+            })
+        }),
+        registerAgentApiTool(context, {
             name: 'query_open_erp_record_timestamps',
             route: '/v1/records/timestamps',
             capability: 'records.timestamps',

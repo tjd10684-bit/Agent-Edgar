@@ -156,7 +156,10 @@ class EdgarBrain:
         if not isinstance(request, PermissionRequestCustomTool):
             return PermissionDecisionReject(feedback="Only Edgar's Open ERP tools are available here.")
         args = request.args if isinstance(request.args, dict) else {}
-        confirmation = self.toolbox.confirmation(request.tool_name, args)
+        try:
+            confirmation = self.toolbox.confirmation(request.tool_name, args)
+        except ToolError as error:
+            return PermissionDecisionReject(feedback=str(error))
         if confirmation is None:
             return PermissionDecisionApproveOnce()
         answer: concurrent.futures.Future = concurrent.futures.Future()

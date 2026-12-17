@@ -39,6 +39,7 @@ class FakeClient:
             "capabilities": [
                 "jobs.query", "blankets.query", "parts.open", "records.timestamps", "records.open",
                 "contacts.query", "contacts.identities", "crystal_ball.parts", "documents.list", "documents.open",
+                "orders.materials",
             ],
         }
 
@@ -53,6 +54,11 @@ class FakeClient:
         if kind == "part":
             return {"total": 2 if kwargs.get("customer") == "Acme Tooling" else 0, "records": []}
         return {"records": [{"number": "Q-7", "customer": "Acme", "record_ref": "quote-1"}]}
+
+    def query_order_materials(self, number, **kwargs):
+        sdk_call("query_order_materials", number, **kwargs)
+        self.calls.append(("query_order_materials", number, kwargs))
+        return {"lines": [{"part_number": "P-10", "quantity": 3}]}
 
     def query_contacts(self, name, **kwargs):
         sdk_call("query_contacts", name, **kwargs)
@@ -142,6 +148,39 @@ def test_paired_tool_passes_only_its_fields_and_confirms_first():
     assert toolbox.client.calls == [
         ("open_part", {"build_ref": "b1", "part_number": "A1", "revision": "", "customer": "ACME"}),
     ]
+
+
+def test_po_materials_checks_customer_before_requesting_the_exact_release():
+    toolbox = paired_toolbox()
+    name = "query_open_erp_order_materials"
+    args = {"number": "P-1", "customer": "ACM", "release_number": 2, "offset": 0}
+    _, message = toolbox.confirmation(name, args)
+    assert all(text in message for text in ("Training snapshot", "P-1", "release 2", "Contact Registry", "chat model"))
+    assert json.loads(toolbox.execute(name, args))["lines"][0]["quantity"] == 3
+    assert toolbox.client.calls == [
+        ("query_contacts", "ACM", {"kind": "customer", "include_inactive": True, "identities_only": True}),
+        ("query_order_materials", "P-1", {"customer": "Acme Tooling", "release_number": 2, "offset": 0}),
+    ]
+
+
+def test_supplier_page_confirms_the_catalog_url_and_reports_browser_failure(monkeypatch):
+    toolbox = Toolbox()
+    opened = []
+    monkeypatch.setattr("edgar_desktop.tools.webbrowser.open_new_tab", lambda url: opened.append(url) or True)
+    name = "open_supplier_part_page"
+    args = {"supplier": "mmc", "supplier_part": "9083K47"}
+    url = "https://www.mcmaster.com/9083K47/"
+    assert url in toolbox.confirmation(name, args)[1]
+    assert not opened
+    with pytest.raises(ToolError, match="Desktop Edgar can open only"):
+        toolbox.execute(name, {**args, "supplier": "https://example.com"})
+    with pytest.raises(ToolError, match="catalog part number"):
+        toolbox.execute(name, {**args, "supplier_part": "9083K47 >> 6FT"})
+    assert json.loads(toolbox.execute(name, args))["url"] == url
+    assert opened == [url]
+    monkeypatch.setattr("edgar_desktop.tools.webbrowser.open_new_tab", lambda url: False)
+    with pytest.raises(ToolError, match="did not open"):
+        toolbox.execute(name, args)
 
 
 def test_timestamp_tool_confirms_read_and_can_open_the_selected_record():
