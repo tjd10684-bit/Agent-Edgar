@@ -1,16 +1,31 @@
+import inspect
 import json
+import os
 import sys
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "desktop"))
+SDK = Path(os.environ.get("EDGAR_AGENT_SDK") or Path(__file__).resolve().parents[2] / "Open-ERP-Agent-SDK" / "python")
+sys.path.insert(1, str(SDK / "src"))
 
 from edgar_desktop.app import markdown_segments  # noqa: E402
 from edgar_desktop.docking import dock_rect  # noqa: E402
 from edgar_desktop.tools import (  # noqa: E402
     SPECS, Toolbox, ToolError, load_tool_definitions, system_prompt, take_launch_pairing,
 )
+
+try:
+    from open_erp_agent import AgentApiClient  # noqa: E402
+except ImportError:
+    AgentApiClient = None
+
+
+def sdk_call(method, *args, **kwargs):
+    """Fail, as the real client would, when Edgar calls an SDK method that doesn't exist or takes other arguments."""
+    if AgentApiClient is not None:
+        inspect.signature(getattr(AgentApiClient, method)).bind(None, *args, **kwargs)
 
 
 class FakeClient:
@@ -28,16 +43,19 @@ class FakeClient:
         }
 
     def open_part(self, **kwargs):
+        sdk_call("open_part", **kwargs)
         self.calls.append(("open_part", kwargs))
         return {"opened": True}
 
     def query_record_timestamps(self, kind, **kwargs):
+        sdk_call("query_record_timestamps", kind, **kwargs)
         self.calls.append(("query_record_timestamps", kind, kwargs))
         if kind == "part":
             return {"total": 2 if kwargs.get("customer") == "Acme Tooling" else 0, "records": []}
         return {"records": [{"number": "Q-7", "customer": "Acme", "record_ref": "quote-1"}]}
 
     def query_contacts(self, name, **kwargs):
+        sdk_call("query_contacts", name, **kwargs)
         self.calls.append(("query_contacts", name, kwargs))
         matches = {
             "ACM": {"resolution": {"status": "resolved", "customer": "Acme Tooling"},
@@ -49,14 +67,17 @@ class FakeClient:
         return matches[name]
 
     def query_blankets(self, po_number, **kwargs):
+        sdk_call("query_blankets", po_number, **kwargs)
         self.calls.append(("query_blankets", po_number, kwargs))
         return {"records": [{"part_number": "P-10", "remaining_unreleased": 45}]}
 
     def open_record(self, kind, number, **kwargs):
+        sdk_call("open_record", kind, number, **kwargs)
         self.calls.append(("open_record", kind, number, kwargs))
         return {"opened": True}
 
     def query_jobs(self, **kwargs):
+        sdk_call("query_jobs", **kwargs)
         if kwargs.get("filters", {}).get("customer"):
             self.calls.append(("query_jobs", kwargs))
             return {"records": [], "total": 0}
@@ -65,6 +86,7 @@ class FakeClient:
         raise error
 
     def crystal_ball_parts(self, parts, **kwargs):
+        sdk_call("crystal_ball_parts", parts, **kwargs)
         self.calls.append(("crystal_ball_parts", parts, kwargs))
         return {"parts": parts}
 
@@ -249,6 +271,22 @@ def test_missing_capability_and_expired_session_give_readable_errors():
     with pytest.raises(ToolError, match="expired"):
         toolbox.execute("query_open_erp_jobs", {})
     assert not toolbox.connected
+
+
+def test_unexpected_tool_error_is_reported_readably_and_keeps_the_connection():
+    toolbox = paired_toolbox()
+    toolbox.client.query_contacts = lambda name, *, kind=None, include_inactive=False: {}
+    with pytest.raises(ToolError, match=r"internal error \(TypeError: .*identities_only.*out of step"):
+        toolbox.execute("query_open_erp_jobs", {"filters": {"customer": "ACM"}})
+    assert toolbox.connected
+
+
+def test_fake_client_matches_the_agent_sdk():
+    if AgentApiClient is None:
+        pytest.skip(f"Open ERP Agent SDK not found at {SDK}; set EDGAR_AGENT_SDK to check the fake client against it.")
+    for name in vars(FakeClient):
+        if not name.startswith("_"):
+            assert callable(getattr(AgentApiClient, name, None)), f"AgentApiClient has no {name}()"
 
 
 def test_launch_pairing_is_taken_out_of_the_environment():

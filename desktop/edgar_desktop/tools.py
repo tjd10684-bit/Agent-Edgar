@@ -520,5 +520,8 @@ class Toolbox:
                 ) from error
             if type(error).__name__ == "AgentApiError":
                 raise ToolError(str(error)) from error
-            raise
+            raise ToolError(
+                f"Edgar couldn't run {name} because of an internal error ({type(error).__name__}: {error}). "
+                "Edgar and the Open ERP Agent SDK may be out of step; update both, then restart Edgar."
+            ) from error
         return json.dumps(result)

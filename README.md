@@ -285,6 +285,9 @@ Choosing an example database switches Edgar back to example-marker validation.
 - If Python is not found, install it and enable its PATH option, then restart VS Code.
 - If the tool is not available, ensure the extension development host is running,
   Copilot Chat is in agent mode, and the tool is enabled in the chat's tools picker.
+- If a desktop tool reports an internal error saying Edgar and the Open ERP Agent SDK
+  may be out of step, update both repositories and restart Edgar. The launcher
+  installs the SDK in editable mode, so updating its folder is enough.
 
 ## Tests
 
@@ -294,6 +297,9 @@ unittest-based query tests and the pytest-based desktop tests. Tests create temp
 fictional SQLite files and never access a real database. `test_screen_guide.py`
 checks that every bold label in the [guide](guide/) appears in Open ERP's source;
 it looks for `..\Open-ERP-DEV` (or `OPEN_ERP_SOURCE`) and is skipped without it.
+The desktop tests also check every call to their stand-in client against the Open ERP
+Agent SDK in `..\Open-ERP-Agent-SDK\python` (or `EDGAR_AGENT_SDK`); without the SDK,
+that check is skipped.
 
 `tests\extension-smoke.js` checks the extension's tools against a stubbed VS Code
 and Agent API. Run it with Node.js (or VS Code's bundled runtime with
