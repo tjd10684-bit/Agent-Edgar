@@ -75,7 +75,7 @@ review the text, and send it. Keep tool approvals as deliberate user clicks.
 
 - First test Windows Voice Access with a microphone. Its wake phrase is fixed
   ("Voice access wake up"); once listening, test its built-in app-switch command
-  and whether it can reliably focus Edgar's Tk text box. It supports offline
+  and whether it can reliably focus Edgar's message box. It supports offline
   recognition after the language files are installed.
 - If Voice Access cannot focus the text box, evaluate a small external Windows
   helper such as AutoHotkey to activate the existing Edgar window and focus the
@@ -92,3 +92,56 @@ review the text, and send it. Keep tool approvals as deliberate user clicks.
 No microphone-based test has been completed. Keep voice activation off by
 default if implemented, and never let wake detection itself submit a message
 or approve an Open ERP action.
+
+## Built but switched off: remembered approvals for desktop Edgar
+
+Goal: approvals like VS Code chat's, which can be given once, for the session,
+for the workspace or always. The desktop window now has this built, with the
+remember buttons visible but greyed out. Nothing is remembered yet.
+
+- The approval dialog replaces the old Yes/No box. **Allow** and **Don't Allow**
+  work as Yes and No did. **Allow for this chat**, **Allow for this database**
+  and **Always allow** are greyed out with a note that remembering isn't
+  switched on. **Settings** has a greyed-out **Forget Approvals** button.
+- Each desktop tool has an approval kind (`ToolSpec.approval` in
+  `desktop/edgar_desktop/tools.py`). `desktop/edgar_desktop/approvals.py` limits
+  how long each kind may be remembered:
+
+| Kind | Tools | May be remembered for |
+| --- | --- | --- |
+| local | Screen guide | Runs without asking |
+| read | Jobs, blankets, PO materials, timestamps, part steps, contacts, ordered together, Crystal Ball numbers, listing documents | This chat |
+| show | Opening a module, record, part or document; showing parts in Crystal Ball | This chat, this database, always |
+| web | Supplier pages, per website | This chat, always |
+| propose | Future step edits and Gmail drafts | This chat |
+| save | Future Material Planner lines | Never; always asks |
+
+- A tool without a kind asks every time. Chat approvals end with **New Chat**
+  or a settings change and apply only to the database they were given for.
+  Database and always approvals would be saved in
+  `%LOCALAPPDATA%\Edgar\desktop-approvals.json`. A saved approval stops counting
+  if its tool's kind no longer allows that scope.
+- Edgar keeps this memory itself and always answers the Copilot SDK with
+  approve-once. SDK 2.0.8 has experimental session and location approvals, but
+  they remember a tool by name only, so they couldn't end on a database change
+  or remember a website.
+- Fixed at the same time: desktop supplier pages were registered with
+  `skip_permission`, which the SDK documents as bypassing the prompt. Now only
+  local tools skip it, so supplier pages ask first and show the exact address.
+  Tests cover this; it hasn't been tried in a live Copilot chat yet.
+
+To switch it on:
+
+1. Review the table. In particular: should opening a file allow **Always
+   allow**? Database approvals are keyed by the database name Open ERP reports
+   when pairing, so two snapshots with the same name would share them.
+2. Set `SCOPED_APPROVALS_ENABLED = True` in `approvals.py`.
+3. In a live Copilot chat, try each button, **New Chat**, reconnecting to
+   another database, **Forget Approvals**, and a supplier page.
+4. Update the README's desktop section.
+
+VS Code already offers its own scopes for Edgar's tools, so VS Code could
+auto-approve `#edgarMaterialPlan`, the one tool that saves. Nothing was changed
+there. Before relying on approvals, check whether VS Code's
+`chat.tools.eligibleForAutoApproval` setting (`"edgarMaterialPlan": false`)
+keeps it asking, and whether the extension can set that itself.

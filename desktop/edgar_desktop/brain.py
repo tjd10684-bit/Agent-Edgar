@@ -2,7 +2,7 @@
 
 Runs the Copilot SDK on a background asyncio thread. The SDK runs in "empty" mode,
 so the model sees only Edgar's tools, with no shell or file access. Events and
-confirmation requests go to the Tk thread through ``ui_queue``.
+confirmation requests go to the window's thread through ``ui_queue``.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from copilot.session_events import (
 )
 from copilot.tools import Tool, ToolResult
 
+from .approvals import APPROVALS_FILE, LOCAL, Approvals
 from .tools import SPECS_BY_NAME, Toolbox, ToolError, load_tool_definitions, system_prompt
 
 COPILOT = "copilot"
@@ -53,9 +54,10 @@ def session_options(provider: dict) -> dict:
 
 
 class EdgarBrain:
-    def __init__(self, toolbox: Toolbox, ui_queue: queue.Queue):
+    def __init__(self, toolbox: Toolbox, ui_queue: queue.Queue, approvals: Approvals | None = None):
         self.toolbox = toolbox
         self.ui_queue = ui_queue
+        self.approvals = approvals if approvals is not None else Approvals(data_directory() / APPROVALS_FILE)
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, name="edgar-brain", daemon=True)
         self._thread.start()
@@ -103,6 +105,7 @@ class EdgarBrain:
         if self._session is not None:
             session, self._session = self._session, None
             await session.disconnect()
+        self.approvals.new_chat()
         definitions = load_tool_definitions()
         tools = [
             Tool(
@@ -110,8 +113,8 @@ class EdgarBrain:
                 description=definition["description"],
                 parameters=definition["parameters"],
                 handler=self._run_tool,
-                # Local reads such as the screen guide run without asking, as in VS Code.
-                skip_permission=SPECS_BY_NAME[definition["name"]].confirm is None,
+                # Local tools such as the screen guide run without asking, as in VS Code.
+                skip_permission=SPECS_BY_NAME[definition["name"]].approval == LOCAL,
             )
             for definition in definitions
         ]
@@ -158,15 +161,24 @@ class EdgarBrain:
         args = request.args if isinstance(request.args, dict) else {}
         try:
             confirmation = self.toolbox.confirmation(request.tool_name, args)
+            site = self.toolbox.website(request.tool_name, args)
         except ToolError as error:
             return PermissionDecisionReject(feedback=str(error))
         if confirmation is None:
             return PermissionDecisionApproveOnce()
-        answer: concurrent.futures.Future = concurrent.futures.Future()
-        self.ui_queue.put(("confirm", confirmation[0], confirmation[1], answer))
-        if await asyncio.wrap_future(answer):
+        spec = SPECS_BY_NAME.get(request.tool_name)
+        kind = spec.approval if spec else None
+        database = self.toolbox.database
+        if self.approvals.remembered(request.tool_name, kind, database, site):
             return PermissionDecisionApproveOnce()
-        return PermissionDecisionReject(feedback="The user declined this action.")
+        answer: concurrent.futures.Future = concurrent.futures.Future()
+        scopes = self.approvals.scopes(kind, database, site)
+        self.ui_queue.put(("confirm", confirmation[0], confirmation[1], scopes, answer))
+        choice = await asyncio.wrap_future(answer)
+        if choice is None:
+            return PermissionDecisionReject(feedback="The user declined this action.")
+        self.approvals.remember(request.tool_name, kind, choice, database, site)
+        return PermissionDecisionApproveOnce()
 
     def _on_event(self, event) -> None:
         if event.agent_id:

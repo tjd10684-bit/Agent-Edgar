@@ -1,15 +1,23 @@
-"""Edgar's desktop chat window, in Open ERP's plain Tkinter/ttk style."""
+"""Edgar's desktop chat window, in the style of Open ERP's Qt client."""
 
 from __future__ import annotations
 
 import json
 import queue
 import re
-import tkinter as tk
-from tkinter import messagebox, ttk
 
+import shiboken6
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QKeyEvent, QTextBlockFormat, QTextCharFormat, QTextCursor
+from PySide6.QtWidgets import (
+    QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QPlainTextEdit, QPushButton, QRadioButton, QTextEdit, QToolBar, QVBoxLayout, QWidget,
+)
+
+from .approvals import ALWAYS, CHAT, DATABASE, ONCE, SCOPE_LABELS
 from .docking import Docker
-from .theme import ThemeFollower
+from .theme import DEFAULT_COLORS, ThemeFollower
+from .toggle_switch import ToggleSwitch
 from .tools import Toolbox
 
 SETTINGS_FILE = "desktop-settings.json"
@@ -21,11 +29,13 @@ DEFAULT_SETTINGS = {
     "server_model": "",
     "docked": True,
 }
+# The docked width at 100% display scaling.
+DOCK_WIDTH = 440
 _INLINE = re.compile(r"\*\*(.+?)\*\*|`([^`]+)`|\[([^\]]+)\]\([^)]+\)")
 
 
 def markdown_segments(text: str) -> list[tuple[str, tuple[str, ...]]]:
-    """Split simple Markdown into (text, tags) runs for a Tk Text widget."""
+    """Split simple Markdown into (text, tags) runs for the transcript."""
     segments: list[tuple[str, tuple[str, ...]]] = []
     in_code_block = False
     for line in text.split("\n"):
@@ -78,103 +88,194 @@ def save_settings(settings: dict) -> None:
     path.write_text(json.dumps({key: settings[key] for key in DEFAULT_SETTINGS}, indent=2), encoding="utf-8")
 
 
-class EdgarWindow:
-    def __init__(self, root: tk.Tk, launch_pairing: tuple[str, str] | None = None):
-        from .brain import EdgarBrain
+class MessageBox(QPlainTextEdit):
+    """Where the person types: Enter sends, Shift+Enter starts a new line."""
 
-        self.root = root
+    submitted = Signal()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                self.insertPlainText("\n")
+            else:
+                self.submitted.emit()
+            return
+        super().keyPressEvent(event)
+
+
+class EdgarWindow(QMainWindow):
+    def __init__(self, launch_pairing: tuple[str, str] | None = None, *, brain=None):
+        super().__init__()
         self.settings = load_settings()
         self.api_key = ""
         self.events: queue.Queue = queue.Queue()
         self.toolbox = Toolbox()
-        self.brain = EdgarBrain(self.toolbox, self.events)
-        self.docker = Docker(root)
+        if brain is None:
+            from .brain import EdgarBrain
+
+            brain = EdgarBrain(self.toolbox, self.events)
+        self.brain = brain
+        self.docker = Docker(lambda: int(self.winId()))
         self.busy = False
         self.chat_ready = False
         self._turn_started = False
         self._stream_id: str | None = None
+        self._stream_start = (0, 0)
+        # The transcript as (text, tags) runs, so it can be redrawn in new colors.
+        self._segments: list[tuple[str, tuple[str, ...]]] = []
+        self._colors = DEFAULT_COLORS
+        self._approval: ApprovalDialog | None = None
         # Ellipsis means the model hasn't been told the connection state yet.
         self._told_connection: object = ...
 
-        root.title("Edgar")
-        root.geometry("440x760")
-        root.minsize(320, 400)
-        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.setWindowTitle("Edgar")
+        self.resize(DOCK_WIDTH, 760)
+        self.setMinimumSize(320, 400)
         self._build()
-        ThemeFollower(root, self._apply_colors)
+        self.theme = ThemeFollower(self, self._apply_colors)
         self._refresh_connection()
         self.start_chat()
         if launch_pairing:
-            root.after(100, lambda: self._pair_from_launch(*launch_pairing))
-        root.after(50, self._drain_events)
-        root.after(300, self._dock_tick)
+            QTimer.singleShot(100, lambda: self._pair_from_launch(*launch_pairing))
+        self.event_timer = QTimer(self)
+        self.event_timer.timeout.connect(self._drain_events)
+        self.event_timer.start(50)
+        self.dock_timer = QTimer(self)
+        self.dock_timer.timeout.connect(self._dock_tick)
+        self.dock_timer.start(300)
 
     # ----- layout -----
     def _build(self) -> None:
-        frame = ttk.Frame(self.root, padding=10)
-        frame.pack(fill=tk.BOTH, expand=True)
+        toolbar = QToolBar("Edgar")
+        toolbar.setMovable(False)
+        toolbar.toggleViewAction().setVisible(False)
+        self.addToolBar(toolbar)
+        self.connect_action = QAction("Connect", self)
+        self.connect_action.triggered.connect(self.toggle_connection)
+        toolbar.addAction(self.connect_action)
+        new_chat = QAction("New Chat", self)
+        new_chat.triggered.connect(self.start_chat)
+        toolbar.addAction(new_chat)
+        settings = QAction("Settings", self)
+        settings.triggered.connect(self.open_settings)
+        toolbar.addAction(settings)
 
-        header = ttk.Frame(frame)
-        header.pack(fill=tk.X)
-        ttk.Label(header, text="Edgar", font=("", 13, "bold")).pack(side=tk.LEFT)
-        ttk.Button(header, text="Settings...", command=self.open_settings).pack(side=tk.RIGHT)
-        self.connect_button = ttk.Button(header, text="Connect...", command=self.toggle_connection)
-        self.connect_button.pack(side=tk.RIGHT, padx=(0, 6))
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(12, 10, 12, 12)
+        layout.setSpacing(8)
+        header = QHBoxLayout()
+        brand = QLabel("Edgar")
+        brand.setObjectName("brand")
+        header.addWidget(brand)
+        header.addStretch()
+        self.dock_switch = ToggleSwitch("Dock beside Open ERP")
+        self.dock_switch.setAccessibleName("Dock beside Open ERP")
+        self.dock_switch.setChecked(bool(self.settings["docked"]))
+        self.dock_switch.toggled.connect(self._dock_changed)
+        header.addWidget(self.dock_switch)
+        layout.addLayout(header)
+        self.connection_label = QLabel()
+        self.connection_label.setObjectName("hint")
+        layout.addWidget(self.connection_label)
 
-        self.connection_var = tk.StringVar()
-        ttk.Label(frame, textvariable=self.connection_var, style="Hint.TLabel").pack(anchor=tk.W, pady=(4, 0))
-        options = ttk.Frame(frame)
-        options.pack(fill=tk.X, pady=(2, 8))
-        self.docked_var = tk.BooleanVar(value=bool(self.settings["docked"]))
-        ttk.Checkbutton(options, text="Dock beside Open ERP", variable=self.docked_var,
-                        command=self._dock_changed).pack(side=tk.LEFT)
-        self.dock_status_var = tk.StringVar()
-        ttk.Label(options, textvariable=self.dock_status_var, style="Hint.TLabel").pack(side=tk.RIGHT)
+        self.transcript = QTextEdit()
+        self.transcript.setObjectName("transcript")
+        self.transcript.setReadOnly(True)
+        self.transcript.setUndoRedoEnabled(False)
+        self.transcript.setAccessibleName("Chat with Edgar")
+        font = self.transcript.font()
+        font.setPointSize(10)
+        self.transcript.setFont(font)
+        layout.addWidget(self.transcript, 1)
 
-        history = ttk.Frame(frame)
-        history.pack(fill=tk.BOTH, expand=True)
-        self.transcript = tk.Text(history, wrap=tk.WORD, state=tk.DISABLED, relief=tk.SOLID, borderwidth=1,
-                                  padx=8, pady=6, font=("TkDefaultFont", 10), cursor="arrow")
-        scroll = ttk.Scrollbar(history, command=self.transcript.yview)
-        self.transcript.configure(yscrollcommand=scroll.set)
-        scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self.transcript.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.transcript.tag_configure("speaker", font=("TkDefaultFont", 10, "bold"), spacing1=8)
-        self.transcript.tag_configure("bold", font=("TkDefaultFont", 10, "bold"))
-        self.transcript.tag_configure("heading", font=("TkDefaultFont", 11, "bold"), spacing1=4)
-        self.transcript.tag_configure("code", font=("TkFixedFont", 9))
-        self.transcript.tag_configure("note", font=("TkDefaultFont", 9, "italic"))
+        entry_row = QHBoxLayout()
+        self.entry = MessageBox()
+        self.entry.setPlaceholderText("Ask Edgar about Open ERP")
+        self.entry.setAccessibleName("Message to Edgar")
+        self.entry.setTabChangesFocus(True)
+        self.entry.setFixedHeight(self.entry.fontMetrics().lineSpacing() * 3 + 16)
+        self.entry.submitted.connect(self.send)
+        entry_row.addWidget(self.entry, 1)
+        buttons = QVBoxLayout()
+        self.send_button = QPushButton("Send")
+        self.send_button.clicked.connect(self.send)
+        buttons.addWidget(self.send_button)
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop_reply)
+        buttons.addWidget(self.stop_button)
+        buttons.addStretch()
+        entry_row.addLayout(buttons)
+        layout.addLayout(entry_row)
+        self.setCentralWidget(body)
 
-        entry_row = ttk.Frame(frame)
-        entry_row.pack(fill=tk.X, pady=(8, 0))
-        buttons = ttk.Frame(entry_row)
-        buttons.pack(side=tk.RIGHT, padx=(6, 0))
-        # width=1 lets the box shrink so the buttons always fit beside it.
-        self.entry = tk.Text(entry_row, height=3, width=1, wrap=tk.WORD, relief=tk.SOLID, borderwidth=1,
-                             font=("TkDefaultFont", 10), padx=6, pady=4)
-        self.entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self.entry.bind("<Return>", self._on_enter)
-        self.send_button = ttk.Button(buttons, text="Send", command=self.send)
-        self.send_button.pack(fill=tk.X)
-        self.stop_button = ttk.Button(buttons, text="Stop", command=self.stop_reply, state=tk.DISABLED)
-        self.stop_button.pack(fill=tk.X, pady=(4, 0))
-        ttk.Button(buttons, text="New Chat", command=self.start_chat).pack(fill=tk.X, pady=(4, 0))
-        self.entry.focus_set()
+        self.dock_status = QLabel()
+        self.dock_status.setObjectName("hint")
+        self.dock_status.setContentsMargins(8, 0, 0, 0)
+        self.statusBar().addWidget(self.dock_status)
+        self.entry.setFocus()
 
     # ----- transcript -----
     def _apply_colors(self, colors: dict[str, str]) -> None:
-        self.transcript.tag_configure("code", background=colors["heading"])
-        self.transcript.tag_configure("note", foreground=colors["hint"])
-        self.transcript.tag_configure("error", foreground=colors["warning"])
+        self._colors = colors
+        self._redraw()
+
+    def _char_format(self, tags: tuple[str, ...]) -> QTextCharFormat:
+        text_format = QTextCharFormat()
+        if {"speaker", "bold", "heading"} & set(tags):
+            text_format.setFontWeight(QFont.Weight.Bold)
+        if "heading" in tags:
+            text_format.setFontPointSize(self.transcript.font().pointSizeF() + 1)
+        if "code" in tags:
+            text_format.setFontFamilies([QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family()])
+            text_format.setBackground(QColor(self._colors["heading"]))
+        if "note" in tags:
+            text_format.setFontItalic(True)
+            text_format.setForeground(QColor(self._colors["hint"]))
+        if "error" in tags:
+            text_format.setForeground(QColor(self._colors["warning"]))
+        return text_format
+
+    def _insert(self, cursor: QTextCursor, text: str, tags: tuple[str, ...]) -> None:
+        if cursor.atBlockStart() and ("speaker" in tags or "heading" in tags):
+            spacing = QTextBlockFormat()
+            spacing.setTopMargin(8 if "speaker" in tags else 4)
+            cursor.setBlockFormat(spacing)
+        cursor.insertText(text, self._char_format(tags))
+        if text.endswith("\n"):
+            # Otherwise the next line inherits a speaker's or heading's spacing.
+            cursor.setBlockFormat(QTextBlockFormat())
+
+    def _end_cursor(self) -> QTextCursor:
+        cursor = QTextCursor(self.transcript.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        return cursor
+
+    def _redraw(self) -> None:
+        self.transcript.clear()
+        cursor = self._end_cursor()
+        for text, tags in self._segments:
+            self._insert(cursor, text, tags)
+        self._scroll_to_end()
+
+    def _scroll_to_end(self) -> None:
+        bar = self.transcript.verticalScrollBar()
+        # After the new text has been laid out.
+        QTimer.singleShot(0, lambda: shiboken6.isValid(bar) and bar.setValue(bar.maximum()))
 
     def _append(self, text: str, tags: tuple[str, ...] = ()) -> None:
-        self.transcript.configure(state=tk.NORMAL)
-        self.transcript.insert(tk.END, text, tags)
-        self.transcript.configure(state=tk.DISABLED)
-        self.transcript.see(tk.END)
+        if not text:
+            return
+        self._segments.append((text, tags))
+        self._insert(self._end_cursor(), text, tags)
+        self._scroll_to_end()
+
+    def _ends_line(self) -> bool:
+        return not self._segments or self._segments[-1][0].endswith("\n")
 
     def _note(self, text: str, tag: str = "note") -> None:
-        if self.transcript.get("end-2c") not in ("\n", ""):
+        if not self._ends_line():
             self._append("\n")
         self._append(text + "\n", (tag,))
 
@@ -195,28 +296,22 @@ class EdgarWindow:
             self.stop_reply()
         self.chat_ready = False
         self._told_connection = ...
-        self.transcript.configure(state=tk.NORMAL)
-        self.transcript.delete("1.0", tk.END)
-        self.transcript.configure(state=tk.DISABLED)
+        self._stream_id = None
+        self._segments.clear()
+        self.transcript.clear()
         source = "your GitHub Copilot account" if self.settings["provider"] == "copilot" else "your model server"
         self._note(f"Starting a new chat using {source}...")
         future = self.brain.start_chat(self.provider())
         future.add_done_callback(lambda done: self.events.put(("chat_started", done.exception())))
 
-    def _on_enter(self, event) -> str | None:
-        if event.state & 0x0001:  # Shift+Enter adds a new line.
-            return None
-        self.send()
-        return "break"
-
     def send(self) -> None:
-        text = self.entry.get("1.0", tk.END).strip()
+        text = self.entry.toPlainText().strip()
         if not text or self.busy:
             return
         if not self.chat_ready:
             self._note("The chat is still starting. Try again in a moment.")
             return
-        self.entry.delete("1.0", tk.END)
+        self.entry.clear()
         self._append("You\n", ("speaker",))
         self._append(text + "\n")
         self._set_busy(True)
@@ -244,16 +339,16 @@ class EdgarWindow:
 
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
-        self.send_button.configure(state=tk.DISABLED if busy else tk.NORMAL)
-        self.stop_button.configure(state=tk.NORMAL if busy else tk.DISABLED)
+        self.send_button.setEnabled(not busy)
+        self.stop_button.setEnabled(busy)
 
     def _drain_events(self) -> None:
         try:
-            while True:
+            # Like a message box, an open approval holds later events until it's answered.
+            while self._approval is None:
                 self._handle(self.events.get_nowait())
         except queue.Empty:
             pass
-        self.root.after(50, self._drain_events)
 
     def _handle(self, event: tuple) -> None:
         kind = event[0]
@@ -267,21 +362,22 @@ class EdgarWindow:
             self._start_edgar_reply()
             if self._stream_id != event[1]:
                 self._stream_id = event[1]
-                self._stream_index = self.transcript.index("end-1c")
+                self._stream_start = (len(self._segments), self._end_cursor().position())
             self._append(event[2])
         elif kind == "message":
             if not event[2].strip():
                 return
             self._start_edgar_reply()
-            self.transcript.configure(state=tk.NORMAL)
             if self._stream_id == event[1]:
-                self.transcript.delete(self._stream_index, "end-1c")
-            elif self.transcript.get("end-2c") != "\n":
-                self.transcript.insert(tk.END, "\n")
+                index, position = self._stream_start
+                del self._segments[index:]
+                cursor = self._end_cursor()
+                cursor.setPosition(position, QTextCursor.MoveMode.KeepAnchor)
+                cursor.removeSelectedText()
+            elif not self._ends_line():
+                self._append("\n")
             for text, tags in markdown_segments(event[2].strip()):
-                self.transcript.insert(tk.END, text, tags)
-            self.transcript.configure(state=tk.DISABLED)
-            self.transcript.see(tk.END)
+                self._append(text, tags)
             self._stream_id = None
         elif kind == "activity":
             self._start_edgar_reply()
@@ -292,10 +388,10 @@ class EdgarWindow:
         elif kind == "call":
             event[1]()
         elif kind == "confirm":
-            _, title, message, answer = event
-            approved = messagebox.askyesno(title, message, parent=self.root)
-            if not answer.done():
-                answer.set_result(approved)
+            _, title, message, scopes, answer = event
+            self._approval = ApprovalDialog(self, title, message, scopes,
+                                            lambda choice: self._approval_answered(answer, choice))
+            self._approval.open()
         elif kind == "error":
             self._note(event[1], "error")
             self._set_busy(False)
@@ -303,32 +399,37 @@ class EdgarWindow:
             self._set_busy(False)
             self._refresh_connection()
 
+    def _approval_answered(self, answer, choice: str | None) -> None:
+        self._approval = None
+        if not answer.done():
+            answer.set_result(choice)
+
     # ----- Open ERP connection -----
     def _refresh_connection(self) -> None:
         if self.toolbox.connected:
-            self.connection_var.set(f"Connected to {self.toolbox.database}")
-            self.connect_button.configure(text="Disconnect")
+            self.connection_label.setText(f"Connected to {self.toolbox.database}")
+            self.connect_action.setText("Disconnect")
         else:
-            self.connection_var.set("Not connected to Open ERP")
-            self.connect_button.configure(text="Connect...")
+            self.connection_label.setText("Not connected to Open ERP")
+            self.connect_action.setText("Connect")
 
     def toggle_connection(self) -> None:
         if self.toolbox.connected:
             try:
                 self.toolbox.disconnect()
             except Exception as error:
-                messagebox.showwarning(
-                    "Disconnect", f"Edgar disconnected, but Open ERP could not be notified: {error}. "
-                    "Stop the Agent API in Open ERP to revoke the session.", parent=self.root)
+                QMessageBox.warning(
+                    self, "Disconnect", f"Edgar disconnected, but Open ERP could not be notified: {error}. "
+                    "Stop the Agent API in Open ERP to revoke the session.")
             self._refresh_connection()
             return
-        PairingDialog(self)
+        PairingDialog(self).open()
 
     def _pair_from_launch(self, endpoint: str, code: str) -> None:
         try:
             info = self.toolbox.pair(endpoint, code)
         except Exception as error:
-            self._note(f"Open ERP started Edgar, but pairing failed: {error} Click Connect... to pair by hand.")
+            self._note(f"Open ERP started Edgar, but pairing failed: {error} Click Connect to pair by hand.")
             return
         self.settings["endpoint"] = endpoint
         save_settings(self.settings)
@@ -336,146 +437,244 @@ class EdgarWindow:
         self._note(f"Open ERP started Edgar and connected him to {info.get('database_name') or 'Open ERP'}.")
 
     # ----- docking -----
-    def _dock_changed(self) -> None:
-        self.settings["docked"] = bool(self.docked_var.get())
+    def _dock_changed(self, docked: bool) -> None:
+        self.settings["docked"] = docked
         save_settings(self.settings)
-        if not self.settings["docked"]:
+        if not docked:
             self.docker.release()
-            self.dock_status_var.set("")
+            self.dock_status.setText("")
 
     def _dock_tick(self) -> None:
-        if self.docked_var.get():
+        if self.dock_switch.isChecked():
+            # Docking works in physical pixels, so scale the width with the display.
+            self.docker.width = round(DOCK_WIDTH * self.devicePixelRatioF())
             try:
-                self.dock_status_var.set(self.docker.update())
+                self.dock_status.setText(self.docker.update())
             except Exception as error:
-                self.dock_status_var.set(f"Docking error: {error}")
-        self.root.after(300, self._dock_tick)
+                self.dock_status.setText(f"Docking error: {error}")
 
     # ----- settings -----
     def open_settings(self) -> None:
-        SettingsDialog(self)
+        SettingsDialog(self).open()
 
-    def close(self) -> None:
+    def closeEvent(self, event) -> None:
+        if self._approval is not None:
+            self._approval.finish(None)
+        self.event_timer.stop()
+        self.dock_timer.stop()
         try:
             self.toolbox.disconnect()
         except Exception:
             pass
         self.brain.shutdown()
-        self.root.destroy()
+        super().closeEvent(event)
 
 
-class _Dialog:
-    def __init__(self, owner: EdgarWindow, title: str):
+class _Dialog(QDialog):
+    def __init__(self, owner: EdgarWindow, title: str, heading: str | None = None):
+        super().__init__(owner)
         self.owner = owner
-        self.window = tk.Toplevel(owner.root)
-        self.window.title(title)
-        self.window.transient(owner.root)
-        self.window.resizable(False, False)
-        self.frame = ttk.Frame(self.window, padding=14)
-        self.frame.pack(fill=tk.BOTH, expand=True)
+        self.setWindowTitle(title)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setMinimumWidth(400)
+        self.body = QVBoxLayout(self)
+        self.body.setContentsMargins(16, 14, 16, 14)
+        self.body.setSpacing(8)
+        if heading:
+            self.label(heading).setObjectName("dialogTitle")
 
-    def buttons(self, ok_text: str, ok) -> None:
-        row = ttk.Frame(self.frame)
-        row.pack(fill=tk.X, pady=(12, 0))
-        ttk.Button(row, text="Cancel", command=self.window.destroy).pack(side=tk.RIGHT)
-        ttk.Button(row, text=ok_text, command=ok).pack(side=tk.RIGHT, padx=(0, 6))
-        self.window.bind("<Escape>", lambda _: self.window.destroy())
-        self.window.grab_set()
+    def label(self, text: str, hint: bool = False) -> QLabel:
+        label = QLabel(text)
+        # Plain text, so tool details are shown exactly as given.
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        if hint:
+            label.setObjectName("hint")
+        self.body.addWidget(label)
+        return label
+
+    def buttons(self, ok_text: str, ok) -> QPushButton:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 6, 0, 0)
+        row.addStretch()
+        ok_button = QPushButton(ok_text)
+        ok_button.setDefault(True)
+        ok_button.clicked.connect(ok)
+        row.addWidget(ok_button)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        row.addWidget(cancel)
+        self.body.addLayout(row)
+        return ok_button
+
+
+class ApprovalDialog(_Dialog):
+    """Asks before a tool runs, like VS Code chat's approval prompt.
+
+    The remember buttons are enabled only for the scopes in ``scopes``, which is empty while
+    remembering approvals is switched off. ``answer`` receives ONCE, a remembered scope, or None.
+    """
+
+    def __init__(self, owner: EdgarWindow, title: str, message: str, scopes: tuple[str, ...], answer):
+        super().__init__(owner, title, title)
+        self._answer = answer
+        self.label(message)
+        remember = QHBoxLayout()
+        remember.setContentsMargins(0, 6, 0, 0)
+        self.scope_buttons: dict[str, QPushButton] = {}
+        for scope in (CHAT, DATABASE, ALWAYS):
+            button = QPushButton(SCOPE_LABELS[scope])
+            button.setEnabled(scope in scopes)
+            button.clicked.connect(lambda _=False, scope=scope: self.finish(scope))
+            remember.addWidget(button)
+            self.scope_buttons[scope] = button
+        remember.addStretch()
+        self.body.addLayout(remember)
+        if not owner.brain.approvals.enabled:
+            self.label("Remembering approvals isn't switched on yet.", hint=True)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 6, 0, 0)
+        row.addStretch()
+        # Enter presses the focused button, as in a message box; Escape or closing means Don't Allow.
+        self.allow_button = QPushButton("Allow")
+        self.allow_button.clicked.connect(lambda: self.finish(ONCE))
+        row.addWidget(self.allow_button)
+        deny = QPushButton("Don't Allow")
+        deny.clicked.connect(lambda: self.finish(None))
+        row.addWidget(deny)
+        self.body.addLayout(row)
+        self.finished.connect(lambda _: self._reply(None))
+        self.allow_button.setFocus()
+
+    def finish(self, choice: str | None) -> None:
+        self._reply(choice)
+        self.close()
+
+    def _reply(self, choice: str | None) -> None:
+        if self._answer is None:
+            return
+        answer, self._answer = self._answer, None
+        answer(choice)
 
 
 class PairingDialog(_Dialog):
     def __init__(self, owner: EdgarWindow):
-        super().__init__(owner, "Connect Edgar to Open ERP")
-        ttk.Label(self.frame, text="Connect to Open ERP", font=("", 12, "bold")).pack(anchor=tk.W)
-        ttk.Label(self.frame, wraplength=360, justify=tk.LEFT, text=(
-            "In Open ERP, open Database > Agent API and start it. Enter the endpoint and one-time code it shows."
-        )).pack(anchor=tk.W, pady=(4, 8))
-        ttk.Label(self.frame, text="Endpoint").pack(anchor=tk.W)
-        self.endpoint = ttk.Entry(self.frame, width=40)
-        self.endpoint.insert(0, owner.settings["endpoint"] or "http://127.0.0.1:")
-        self.endpoint.pack(fill=tk.X)
-        ttk.Label(self.frame, text="Pairing code").pack(anchor=tk.W, pady=(6, 0))
-        self.code = ttk.Entry(self.frame, width=40, show="*")
-        self.code.pack(fill=tk.X)
-        ttk.Label(self.frame, wraplength=360, justify=tk.LEFT, style="Hint.TLabel", text=(
+        super().__init__(owner, "Connect Edgar to Open ERP", "Connect to Open ERP")
+        self.label("In Open ERP, open Database > Agent API and start it. Enter the endpoint and one-time code it shows.")
+        form = QFormLayout()
+        self.endpoint = QLineEdit(owner.settings["endpoint"] or "http://127.0.0.1:")
+        form.addRow("Endpoint", self.endpoint)
+        self.code = QLineEdit()
+        self.code.setEchoMode(QLineEdit.EchoMode.Password)
+        form.addRow("Pairing code", self.code)
+        self.body.addLayout(form)
+        self.label(
             "Check in Open ERP that its database is your training snapshot, not the live database. "
-            "Edgar asks before each read or show, and results are sent to your chat model."
-        )).pack(anchor=tk.W, pady=(8, 0))
+            "Edgar asks before each read or show, and results are sent to your chat model.", hint=True,
+        )
         self.buttons("Pair with Open ERP", self.pair)
-        self.window.bind("<Return>", lambda _: self.pair())
-        (self.code if owner.settings["endpoint"] else self.endpoint).focus_set()
+        (self.code if owner.settings["endpoint"] else self.endpoint).setFocus()
 
     def pair(self) -> None:
-        endpoint = self.endpoint.get().strip()
-        code = self.code.get().strip()
+        endpoint = self.endpoint.text().strip()
+        code = self.code.text().strip()
         if not code:
-            messagebox.showwarning("Pairing code", "Enter the one-time code shown in Open ERP.", parent=self.window)
+            QMessageBox.warning(self, "Pairing code", "Enter the one-time code shown in Open ERP.")
             return
         try:
             info = self.owner.toolbox.pair(endpoint, code)
         except Exception as error:
-            messagebox.showerror("Couldn't connect", str(error), parent=self.window)
+            QMessageBox.critical(self, "Couldn't connect", str(error))
             return
         self.owner.settings["endpoint"] = endpoint
         save_settings(self.owner.settings)
         self.owner._refresh_connection()
         self.owner._note(f"Connected to {info.get('database_name') or 'Open ERP'}.")
-        self.window.destroy()
+        self.accept()
 
 
 class SettingsDialog(_Dialog):
     def __init__(self, owner: EdgarWindow):
         super().__init__(owner, "Edgar Settings")
         settings = owner.settings
-        ttk.Label(self.frame, text="Chat model", font=("", 12, "bold")).pack(anchor=tk.W)
-        self.provider = tk.StringVar(value=settings["provider"])
-        ttk.Radiobutton(self.frame, text="GitHub Copilot (your signed-in account)", value="copilot",
-                        variable=self.provider).pack(anchor=tk.W, pady=(6, 0))
-        row = ttk.Frame(self.frame)
-        row.pack(fill=tk.X, padx=(20, 0))
-        ttk.Label(row, text="Model").pack(side=tk.LEFT)
-        self.model = ttk.Combobox(row, values=[settings["model"]], width=28)
-        self.model.set(settings["model"])
-        self.model.pack(side=tk.LEFT, padx=(6, 0))
+        chat_model = QGroupBox("Chat model")
+        layout = QVBoxLayout(chat_model)
+        layout.setContentsMargins(12, 18, 12, 12)
+        self.copilot = QRadioButton("GitHub Copilot (your signed-in account)")
+        self.openai = QRadioButton("OpenAI-compatible server (Ollama, LM Studio, vLLM...)")
+        (self.openai if settings["provider"] == "openai" else self.copilot).setChecked(True)
+        layout.addWidget(self.copilot)
+        copilot = QFormLayout()
+        copilot.setContentsMargins(20, 0, 0, 6)
+        self.model = QComboBox()
+        self.model.setEditable(True)
+        self.model.addItem(settings["model"])
+        copilot.addRow("Model", self.model)
+        layout.addLayout(copilot)
         owner.brain.list_models().add_done_callback(self._models_loaded)
+        layout.addWidget(self.openai)
+        server = QFormLayout()
+        server.setContentsMargins(20, 0, 0, 0)
+        self.base_url = QLineEdit(settings["base_url"])
+        server.addRow("Server URL", self.base_url)
+        self.server_model = QLineEdit(settings["server_model"])
+        server.addRow("Model", self.server_model)
+        self.api_key = QLineEdit(owner.api_key)
+        self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        server.addRow("API key", self.api_key)
+        key_hint = QLabel("Optional; kept only until Edgar closes.")
+        key_hint.setObjectName("hint")
+        server.addRow("", key_hint)
+        layout.addLayout(server)
+        self.body.addWidget(chat_model)
 
-        ttk.Radiobutton(self.frame, text="OpenAI-compatible server (Ollama, LM Studio, vLLM...)",
-                        value="openai", variable=self.provider).pack(anchor=tk.W, pady=(10, 0))
-        server = ttk.Frame(self.frame)
-        server.pack(fill=tk.X, padx=(20, 0))
-        self.base_url = self._field(server, "Server URL", settings["base_url"], 0)
-        self.server_model = self._field(server, "Model", settings["server_model"], 1)
-        self.api_key = self._field(server, "API key", owner.api_key, 2, show="*")
-        ttk.Label(server, text="Optional; kept only until Edgar closes.", style="Hint.TLabel").grid(
-            row=3, column=1, sticky=tk.W)
-        ttk.Label(self.frame, wraplength=380, justify=tk.LEFT, style="Hint.TLabel",
-                  text="Saving starts a new chat.").pack(anchor=tk.W, pady=(10, 0))
+        approvals = owner.brain.approvals
+        remembered = QGroupBox("Approvals")
+        layout = QVBoxLayout(remembered)
+        layout.setContentsMargins(12, 18, 12, 12)
+        self.forget_button = QPushButton("Forget Approvals")
+        self.forget_button.setEnabled(approvals.enabled)
+        self.forget_button.clicked.connect(self.forget_approvals)
+        layout.addWidget(self.forget_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        approvals_hint = QLabel(
+            "Edgar will ask again before every Open ERP tool and web page."
+            if approvals.enabled else "Remembering approvals isn't switched on yet, so Edgar asks every time."
+        )
+        approvals_hint.setObjectName("hint")
+        approvals_hint.setWordWrap(True)
+        layout.addWidget(approvals_hint)
+        self.body.addWidget(remembered)
+        self.label("Saving starts a new chat.", hint=True)
         self.buttons("Save", self.save)
 
-    @staticmethod
-    def _field(parent, label: str, value: str, row: int, show: str = "") -> ttk.Entry:
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky=tk.W, pady=2)
-        entry = ttk.Entry(parent, width=34, show=show)
-        entry.insert(0, value)
-        entry.grid(row=row, column=1, sticky=tk.W, padx=(6, 0), pady=2)
-        return entry
-
     def _models_loaded(self, future) -> None:
-        # Runs on the chat thread, so hand the update to the Tk thread.
+        # Runs on the chat thread, so hand the update to the window's thread.
         if future.exception() is None:
             models = future.result()
-            self.owner.events.put(("call", lambda: self.model.winfo_exists() and self.model.configure(values=models)))
+            self.owner.events.put(("call", lambda: self._show_models(models)))
+
+    def _show_models(self, models: list[str]) -> None:
+        if not shiboken6.isValid(self.model):
+            return
+        chosen = self.model.currentText()
+        self.model.clear()
+        self.model.addItems(models)
+        self.model.setCurrentText(chosen)
+
+    def forget_approvals(self) -> None:
+        self.owner.brain.approvals.forget_all()
+        self.owner._note("Forgot remembered approvals. Edgar will ask again before each action.")
 
     def save(self) -> None:
         settings = self.owner.settings
-        settings["provider"] = self.provider.get()
-        settings["model"] = self.model.get().strip() or "auto"
-        settings["base_url"] = self.base_url.get().strip()
-        settings["server_model"] = self.server_model.get().strip()
+        settings["provider"] = "openai" if self.openai.isChecked() else "copilot"
+        settings["model"] = self.model.currentText().strip() or "auto"
+        settings["base_url"] = self.base_url.text().strip()
+        settings["server_model"] = self.server_model.text().strip()
         if settings["provider"] == "openai" and not (settings["base_url"] and settings["server_model"]):
-            messagebox.showwarning("Model server", "Enter the server URL and model name.", parent=self.window)
+            QMessageBox.warning(self, "Model server", "Enter the server URL and model name.")
             return
-        self.owner.api_key = self.api_key.get().strip()
+        self.owner.api_key = self.api_key.text().strip()
         save_settings(settings)
-        self.window.destroy()
+        self.accept()
         self.owner.start_chat()

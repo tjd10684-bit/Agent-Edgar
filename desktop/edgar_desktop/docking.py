@@ -6,9 +6,12 @@ import ctypes
 import os
 import re
 import sys
+from collections.abc import Callable
 from ctypes import wintypes
 
 OPEN_ERP_TITLE = re.compile(r"^Open ERP \d")
+# Qt names its top-level window classes like "Qt6121QWindowIcon"; Tk's are "TkTopLevel".
+QT_WINDOW_CLASS = re.compile(r"^Qt\d*QWindow")
 Rect = tuple[int, int, int, int]  # left, top, right, bottom
 
 
@@ -34,6 +37,7 @@ if sys.platform == "win32":
     _user32.EnumWindows.argtypes = [_EnumWindowsProc, wintypes.LPARAM]
     _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _user32.IsWindowVisible.argtypes = [wintypes.HWND]
     _user32.IsWindow.argtypes = [wintypes.HWND]
     _user32.IsIconic.argtypes = [wintypes.HWND]
@@ -62,22 +66,12 @@ _HWND_NOTOPMOST = -2
 _SWP_NOSIZE, _SWP_NOMOVE, _SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
 
 
-def enable_dpi_awareness() -> None:
-    """Use real pixels so Open ERP's position and Edgar's position use the same units."""
-    if sys.platform != "win32":
-        return
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except (AttributeError, OSError):
-        pass
-
-
 def _rect(value) -> Rect:
     return value.left, value.top, value.right, value.bottom
 
 
-def find_open_erp_window() -> int | None:
-    """The topmost visible Open ERP main window (title "Open ERP <version>...")."""
+def _find_window(matches: Callable[[int, str], bool]) -> int | None:
+    """The topmost visible window whose handle and title satisfy ``matches``."""
     found: list[int] = []
 
     def visit(hwnd, _):
@@ -86,13 +80,42 @@ def find_open_erp_window() -> int | None:
             if length:
                 buffer = ctypes.create_unicode_buffer(length + 1)
                 _user32.GetWindowTextW(hwnd, buffer, length + 1)
-                if OPEN_ERP_TITLE.match(buffer.value):
+                if matches(hwnd, buffer.value):
                     found.append(hwnd)
                     return False
         return True
 
     _user32.EnumWindows(_EnumWindowsProc(visit), 0)
     return found[0] if found else None
+
+
+def find_open_erp_window() -> int | None:
+    """The topmost visible Open ERP main window (title "Open ERP <version>...")."""
+    return _find_window(lambda _, title: bool(OPEN_ERP_TITLE.match(title)))
+
+
+def _other_process(hwnd: int) -> bool:
+    process = wintypes.DWORD()
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process))
+    return process.value != os.getpid()
+
+
+def open_erp_client() -> str | None:
+    """"tk" or "qt": which Open ERP client is open, or None when neither is.
+
+    The main window Edgar docks beside decides; otherwise any other Open ERP window, such as
+    the Qt client's "Open ERP | Qt Client Migration".
+    """
+    if sys.platform != "win32":
+        return None
+    hwnd = find_open_erp_window() or _find_window(
+        lambda hwnd, title: title.startswith("Open ERP") and _other_process(hwnd),
+    )
+    if hwnd is None:
+        return None
+    buffer = ctypes.create_unicode_buffer(256)
+    _user32.GetClassNameW(hwnd, buffer, 256)
+    return "qt" if QT_WINDOW_CLASS.match(buffer.value) else "tk"
 
 
 def visible_rect(hwnd: int) -> Rect:
@@ -112,16 +135,19 @@ def work_area(hwnd: int) -> Rect:
 
 
 class Docker:
-    """Moves a Tk window beside Open ERP; call ``update`` regularly from the Tk thread."""
+    """Moves a window beside Open ERP; call ``update`` regularly from the window's thread.
 
-    def __init__(self, tk_window, width: int = 440):
-        self.tk_window = tk_window
+    ``window_id`` returns the window's native handle. ``width`` is in physical pixels.
+    """
+
+    def __init__(self, window_id: Callable[[], int], width: int = 440):
+        self.window_id = window_id
         self.width = width
         self._last: tuple | None = None
 
     @property
     def hwnd(self) -> int:
-        return _user32.GetAncestor(self.tk_window.winfo_id(), _GA_ROOT)
+        return _user32.GetAncestor(self.window_id(), _GA_ROOT)
 
     def update(self) -> str:
         """Dock the window and return a short status for the window."""

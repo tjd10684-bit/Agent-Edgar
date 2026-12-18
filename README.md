@@ -249,18 +249,20 @@ files and process memory. Query results are sent to the selected chat model.
 
 ## Desktop window (prototype)
 
-`desktop\Start Edgar.cmd` opens Edgar in his own window, docked beside Open ERP
-(or just inside its right edge when Open ERP fills the screen). Untick **Dock
-beside Open ERP** to move the window freely. The first run creates
-`desktop\.venv` and installs the GitHub Copilot SDK and the Open ERP Agent SDK
-from `..\..\Open-ERP-Agent-SDK\python`; set `EDGAR_AGENT_SDK` to use another
-path. Python 3.11 or newer is required.
+`desktop\Start Edgar.cmd` opens Edgar in his own Qt window, styled like Open ERP's
+Qt client. He docks beside Open ERP's main window (or just inside its right edge
+when Open ERP fills the screen); docking follows the Tk client's main window only.
+Turn off the **Dock beside Open ERP** switch to move the window freely. The first
+run creates `desktop\.venv` and installs PySide6, the GitHub Copilot SDK and the
+Open ERP Agent SDK from `..\..\Open-ERP-Agent-SDK\python`; set `EDGAR_AGENT_SDK`
+to use another path. Python 3.11 or newer is required.
 
 Edgar follows Open ERP's **View > Dark Mode** setting, including changes while
-both windows are running. The launcher installs Open ERP's shared theme library
-from `..\..\Open-ERP-DEV\libs\qms_common` when available; set
-`EDGAR_OPEN_ERP_COMMON` to use another path. Without that library, the desktop
-window uses Tk's default appearance.
+both windows are running. When only the Qt client is open, he follows its
+setting; otherwise he follows the Tk client's. The launcher installs Open ERP's
+shared theme library from `..\..\Open-ERP-DEV\libs\qms_common` when available;
+set `EDGAR_OPEN_ERP_COMMON` to use another path. Without that library, the
+desktop window uses Qt's default appearance.
 
 With an Open ERP development version that includes the assistant launcher:
 
@@ -272,14 +274,16 @@ With an Open ERP development version that includes the assistant launcher:
    been used or expired, Open ERP asks before restarting the API.
 
 These menu items require Master Schedule permission. On older Open ERP versions,
-start the desktop window directly and use **Connect...** instead.
+start the desktop window directly and use **Connect** instead.
 
-- **Connect...** pairs with Open ERP's Agent API, as in VS Code. The token is
+- **Connect** pairs with Open ERP's Agent API, as in VS Code. The token is
   kept in memory only, and Edgar disconnects when the window closes.
-- **Settings...** chooses the chat model: your signed-in GitHub Copilot account,
+- **Settings** chooses the chat model: your signed-in GitHub Copilot account,
   or an OpenAI-compatible server such as Ollama. API keys are not saved.
 - The SDK runs in empty mode, so the model has only Edgar's tools, with no shell
-  or file access. Each Open ERP tool asks **Yes/No** first.
+  or file access. Each Open ERP tool and supplier page asks **Allow** or
+  **Don't Allow** first; only the screen guide runs without asking. Buttons to
+  remember an approval are shown but switched off (see [HANDOFF.md](HANDOFF.md)).
 - Tool names, descriptions and schemas come from `package.json`, the personality
   from `.github\agents\edgar.agent.md` and the screen guide from `guide\`.
 - The window supports the screen guide, jobs, PO materials, blanket reconciliation, record timestamps, part steps, contacts,
@@ -323,7 +327,8 @@ checks that every bold label in the [guide](guide/) appears in Open ERP's source
 it looks for `..\Open-ERP-DEV` (or `OPEN_ERP_SOURCE`) and is skipped without it.
 The desktop tests also check every call to their stand-in client against the Open ERP
 Agent SDK in `..\Open-ERP-Agent-SDK\python` (or `EDGAR_AGENT_SDK`); without the SDK,
-that check is skipped.
+that check is skipped. The window tests need PySide6 and run offscreen; without it
+they are skipped.
 
 `tests\extension-smoke.js` checks the extension's tools against a stubbed VS Code
 and Agent API. Run it with Node.js (or VS Code's bundled runtime with

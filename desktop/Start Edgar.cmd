@@ -4,7 +4,7 @@ setlocal
 set "HERE=%~dp0"
 set "VENV=%HERE%.venv"
 if not defined EDGAR_AGENT_SDK set "EDGAR_AGENT_SDK=%HERE%..\..\Open-ERP-Agent-SDK\python"
-rem Open ERP's shared library supplies its light/dark theme; only its Tk theme code is used, so skip its dependencies.
+rem Open ERP's shared library supplies its light/dark colors and saved View > Dark Mode setting; only that code is used, so skip its dependencies.
 if not defined EDGAR_OPEN_ERP_COMMON set "EDGAR_OPEN_ERP_COMMON=%HERE%..\..\Open-ERP-DEV\libs\qms_common"
 if not exist "%VENV%\Scripts\pythonw.exe" (
     echo Setting up Edgar's desktop window for the first time. This takes a minute...
@@ -12,6 +12,8 @@ if not exist "%VENV%\Scripts\pythonw.exe" (
     "%VENV%\Scripts\python.exe" -m pip install -q -r "%HERE%requirements.txt" || goto :fail
     "%VENV%\Scripts\python.exe" -m pip install -q -e "%EDGAR_AGENT_SDK%" || goto :fail
 )
+rem Windows set up before Edgar moved to Qt need PySide6 added.
+"%VENV%\Scripts\python.exe" -c "import PySide6" 2>nul || "%VENV%\Scripts\python.exe" -m pip install -q -r "%HERE%requirements.txt" || goto :fail
 if exist "%EDGAR_OPEN_ERP_COMMON%\pyproject.toml" (
     "%VENV%\Scripts\python.exe" -c "import qms_common.theme" 2>nul || "%VENV%\Scripts\python.exe" -m pip install -q --no-deps -e "%EDGAR_OPEN_ERP_COMMON%"
 )

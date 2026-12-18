@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any, Callable, Literal, MutableMapping
 from urllib.parse import quote, urlsplit
 
+from .approvals import LOCAL, READ, SHOW, WEB
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # Open ERP's Database > Start Assistant hands these to the program it launches.
 ENDPOINT_VARIABLE = "OPEN_ERP_AGENT_ENDPOINT"
@@ -161,6 +163,9 @@ class ToolSpec:
     confirm: Callable[[dict, str], str] | None = None
     run: Callable[[Any, dict], dict] | None = None
     customer_scope: Literal["customer", "filters", "parts"] | None = None
+    # Approval kind from approvals.py: whether the tool asks and how long an approval may be remembered.
+    # None asks every time.
+    approval: str | None = None
 
 
 def _read(describe: Callable[[dict], str]) -> Callable[[dict, str], str]:
@@ -215,11 +220,13 @@ SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="get_open_erp_screen_guide",
         activity="Reading the screen guide",
+        approval=LOCAL,
     ),
     ToolSpec(
         name="open_supplier_part_page",
         activity="Opening a supplier's catalog page",
         title="Open supplier website",
+        approval=WEB,
     ),
     ToolSpec(
         name="query_open_erp_jobs",
@@ -229,6 +236,7 @@ SPECS: tuple[ToolSpec, ...] = (
         confirm=_read(lambda a: f"job and schedule data (filters: {json.dumps(a.get('filters') or {})})"),
         run=lambda client, a: client.query_jobs(filters=a.get("filters") or {}, group_by=a.get("group_by") or None),
         customer_scope="filters",
+        approval=READ,
     ),
     ToolSpec(
         name="query_open_erp_blankets",
@@ -240,6 +248,7 @@ SPECS: tuple[ToolSpec, ...] = (
             a.get("po_number"), **_pick(a, ("customer", "record_offset", "line_offset")),
         ),
         customer_scope="customer",
+        approval=READ,
     ),
     ToolSpec(
         name="query_open_erp_order_materials",
@@ -253,6 +262,7 @@ SPECS: tuple[ToolSpec, ...] = (
             a.get("number"), **_pick(a, ("customer", "release_number", "offset")),
         ),
         customer_scope="customer",
+        approval=READ,
     ),
     ToolSpec(
         name="query_open_erp_record_timestamps",
@@ -267,6 +277,7 @@ SPECS: tuple[ToolSpec, ...] = (
             )),
         ),
         customer_scope="customer",
+        approval=READ,
     ),
     ToolSpec(
         name="get_open_erp_part_operations",
@@ -280,6 +291,7 @@ SPECS: tuple[ToolSpec, ...] = (
             customer=a.get("customer") or None,
         ),
         customer_scope="customer",
+        approval=READ,
     ),
     ToolSpec(
         name="query_open_erp_contacts",
@@ -294,6 +306,7 @@ SPECS: tuple[ToolSpec, ...] = (
             a.get("name"), kind=a.get("kind") or None, include_inactive=bool(a.get("include_inactive")),
             **({"identities_only": True} if a.get("identities_only") else {}),
         ),
+        approval=READ,
     ),
     ToolSpec(
         name="get_open_erp_parts_ordered_together",
@@ -305,6 +318,7 @@ SPECS: tuple[ToolSpec, ...] = (
             a, ("years", "min_orders", "together", "pairs_only", "customer", "part_number", "limit"),
         )),
         customer_scope="customer",
+        approval=READ,
     ),
     ToolSpec(
         name="get_open_erp_crystal_ball_numbers",
@@ -316,6 +330,7 @@ SPECS: tuple[ToolSpec, ...] = (
             _crystal_ball_parts(a, blank_revision=False), year=a.get("year") or None,
         ),
         customer_scope="parts",
+        approval=READ,
     ),
     ToolSpec(
         name="open_open_erp_module",
@@ -327,6 +342,7 @@ SPECS: tuple[ToolSpec, ...] = (
             "Nothing is changed, and work open in other modules stays as it is."
         ),
         run=lambda client, a: client.open_module(a.get("module")),
+        approval=SHOW,
     ),
     ToolSpec(
         name="open_open_erp_record",
@@ -341,6 +357,7 @@ SPECS: tuple[ToolSpec, ...] = (
             a.get("kind"), a.get("number"),
             **_pick(a, ("customer", "release_number", "line_number", "part_number", "revision", "record_ref")),
         ),
+        approval=SHOW,
     ),
     ToolSpec(
         name="open_open_erp_part",
@@ -356,6 +373,7 @@ SPECS: tuple[ToolSpec, ...] = (
             build_ref=a.get("build_ref"), part_number=a.get("part_number"),
             revision=a.get("revision"), customer=a.get("customer"),
         ),
+        approval=SHOW,
     ),
     ToolSpec(
         name="show_open_erp_parts_in_crystal_ball",
@@ -366,6 +384,7 @@ SPECS: tuple[ToolSpec, ...] = (
         run=lambda client, a: client.show_crystal_ball_parts(
             _crystal_ball_parts(a, blank_revision=True), label=a.get("label") or None,
         ),
+        approval=SHOW,
     ),
     ToolSpec(
         name="list_open_erp_documents",
@@ -379,6 +398,7 @@ SPECS: tuple[ToolSpec, ...] = (
         run=lambda client, a: client.list_documents(
             a.get("kind"), **_pick(a, (*DOCUMENT_FOLDER_KEYS, "subfolder")),
         ),
+        approval=READ,
     ),
     ToolSpec(
         name="open_open_erp_document",
@@ -390,6 +410,7 @@ SPECS: tuple[ToolSpec, ...] = (
             "with this computer's default program for that file type? Edgar doesn't see the file's contents."
         ),
         run=lambda client, a: client.open_document(a.get("kind"), a.get("path"), **_pick(a, DOCUMENT_FOLDER_KEYS)),
+        approval=SHOW,
     ),
 )
 SPECS_BY_NAME = {spec.name: spec for spec in SPECS}
@@ -545,6 +566,12 @@ class Toolbox:
         if _has_customer(args, spec.customer_scope):
             message += _customer_check_notice(args)
         return spec.title, message
+
+    def website(self, name: str, args: dict) -> str | None:
+        """The website a tool would open, so its approval can be remembered per site."""
+        if name != "open_supplier_part_page":
+            return None
+        return urlsplit(_supplier_page(args if isinstance(args, dict) else {}, self._root)["url"]).hostname
 
     def activity(self, name: str, args: dict) -> str:
         if name == "get_open_erp_screen_guide" and isinstance(args, dict):

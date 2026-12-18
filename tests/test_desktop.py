@@ -1,6 +1,7 @@
 import inspect
 import json
 import os
+import queue
 import sys
 from pathlib import Path
 
@@ -9,8 +10,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "desktop"))
 SDK = Path(os.environ.get("EDGAR_AGENT_SDK") or Path(__file__).resolve().parents[2] / "Open-ERP-Agent-SDK" / "python")
 sys.path.insert(1, str(SDK / "src"))
+# Edgar's window tests run without showing anything on screen.
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from edgar_desktop.app import markdown_segments  # noqa: E402
+from edgar_desktop.approvals import (  # noqa: E402
+    ALWAYS, CHAT, DATABASE, ONCE, READ, SAVE, SHOW, WEB, Approvals,
+)
 from edgar_desktop.docking import dock_rect  # noqa: E402
 from edgar_desktop.tools import (  # noqa: E402
     SPECS, Toolbox, ToolError, load_tool_definitions, system_prompt, take_launch_pairing,
@@ -181,6 +186,237 @@ def test_supplier_page_confirms_the_catalog_url_and_reports_browser_failure(monk
     monkeypatch.setattr("edgar_desktop.tools.webbrowser.open_new_tab", lambda url: False)
     with pytest.raises(ToolError, match="did not open"):
         toolbox.execute(name, args)
+
+
+def test_remembering_approvals_stays_off_until_switched_on(tmp_path):
+    path = tmp_path / "approvals.json"
+    approvals = Approvals(path)
+    assert not approvals.enabled and approvals.scopes(SHOW, "Training snapshot") == ()
+    approvals.remember("open_open_erp_module", SHOW, ALWAYS, "Training snapshot")
+    assert not path.exists()
+    path.write_text(json.dumps({"approvals": [{"scope": "always", "tool": "open_open_erp_module", "for": ""}]}))
+    assert not Approvals(path).remembered("open_open_erp_module", SHOW, "Training snapshot")
+    assert Approvals(path, enabled=True).remembered("open_open_erp_module", SHOW, "Training snapshot")
+
+
+def test_remembered_approvals_are_limited_by_kind_database_and_website(tmp_path):
+    path = tmp_path / "approvals.json"
+    approvals = Approvals(path, enabled=True)
+    db, other = "Training snapshot", "Other snapshot"
+    assert approvals.scopes(READ, db) == (CHAT,)
+    approvals.remember("query_open_erp_jobs", READ, CHAT, db)
+    assert approvals.remembered("query_open_erp_jobs", READ, db)
+    assert not approvals.remembered("query_open_erp_jobs", READ, other)
+    with pytest.raises(ValueError):
+        approvals.remember("query_open_erp_jobs", READ, ALWAYS, db)
+    approvals.new_chat()
+    assert not approvals.remembered("query_open_erp_jobs", READ, db)
+
+    approvals.remember("open_open_erp_record", SHOW, DATABASE, db)
+    approvals.remember("open_open_erp_module", SHOW, ALWAYS, db)
+    approvals.remember("open_supplier_part_page", WEB, ALWAYS, None, "www.mcmaster.com")
+    reloaded = Approvals(path, enabled=True)
+    assert reloaded.remembered("open_open_erp_record", SHOW, db)
+    assert not reloaded.remembered("open_open_erp_record", SHOW, other)
+    assert reloaded.remembered("open_open_erp_module", SHOW, other)
+    assert reloaded.remembered("open_supplier_part_page", WEB, db, "www.mcmaster.com")
+    assert not reloaded.remembered("open_supplier_part_page", WEB, db, "example.com")
+    # A saved approval stops counting if its tool's kind no longer allows that scope.
+    assert not reloaded.remembered("open_open_erp_module", READ, db)
+    assert approvals.scopes(SAVE, db) == approvals.scopes(None, db) == approvals.scopes(SHOW, None) == ()
+    reloaded.forget_all()
+    assert not Approvals(path, enabled=True).remembered("open_open_erp_module", SHOW, db)
+
+
+def test_desktop_chat_asks_before_supplier_pages_and_honors_remembered_approvals(tmp_path):
+    pytest.importorskip("copilot")
+    from copilot.rpc import PermissionDecisionApproveOnce, PermissionDecisionReject
+    from copilot.session_events import PermissionRequestCustomTool
+    from edgar_desktop.brain import EdgarBrain
+
+    class FakeSession:
+        def on(self, handler):
+            pass
+
+        async def disconnect(self):
+            pass
+
+    class FakeCopilot:
+        async def create_session(self, **options):
+            self.options = options
+            return FakeSession()
+
+        async def stop(self):
+            pass
+
+    class Clicks(queue.Queue):
+        """Answers each approval prompt with the next button, as the user would."""
+
+        def __init__(self, *choices):
+            super().__init__()
+            self.choices = list(choices)
+            self.asked = []
+
+        def put(self, item, *args, **kwargs):
+            if item[0] != "confirm":
+                return super().put(item, *args, **kwargs)
+            self.asked.append(item[1:4])
+            item[4].set_result(self.choices.pop(0))
+
+    clicks = Clicks(ONCE, CHAT, None, ONCE)
+    brain = EdgarBrain(paired_toolbox(), clicks, Approvals(tmp_path / "approvals.json", enabled=True))
+    brain._client = FakeCopilot()
+
+    def ask(name, args):
+        request = PermissionRequestCustomTool(tool_description="", tool_name=name, args=args)
+        return brain._submit(brain._on_permission(request, None)).result(10)
+
+    try:
+        brain.start_chat({"kind": "copilot"}).result(10)
+        tools = brain._client.options["tools"]["definitions"]
+        assert {tool.name for tool in tools if tool.skip_permission} == {"get_open_erp_screen_guide"}
+
+        assert isinstance(ask("open_supplier_part_page", {"supplier": "MMC", "supplier_part": "9083K47"}),
+                          PermissionDecisionApproveOnce)
+        title, message, scopes = clicks.asked[0]
+        assert title == "Open supplier website" and "https://www.mcmaster.com/9083K47/" in message
+        assert scopes == (CHAT, ALWAYS)
+        jobs = {"filters": {"status": "open"}}
+        assert isinstance(ask("query_open_erp_jobs", jobs), PermissionDecisionApproveOnce)
+        assert isinstance(ask("query_open_erp_jobs", jobs), PermissionDecisionApproveOnce)
+        assert len(clicks.asked) == 2 and clicks.asked[1][2] == (CHAT,)
+        assert isinstance(ask("open_open_erp_module", {"module": "crystal_ball"}), PermissionDecisionReject)
+        brain.start_chat({"kind": "copilot"}).result(10)
+        assert isinstance(ask("query_open_erp_jobs", jobs), PermissionDecisionApproveOnce)
+        assert len(clicks.asked) == 4
+    finally:
+        brain.shutdown()
+
+
+@pytest.fixture
+def qt_app():
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    app = widgets.QApplication.instance() or widgets.QApplication([])
+    app.setStyle("Fusion")
+    yield app
+    app.setStyleSheet("")
+    app.setPalette(app.style().standardPalette())
+
+
+class FakeBrain:
+    def __init__(self):
+        self.approvals = Approvals()
+        self.sent = []
+
+    @staticmethod
+    def _done(result=None):
+        import concurrent.futures
+
+        future = concurrent.futures.Future()
+        future.set_result(result)
+        return future
+
+    def start_chat(self, provider):
+        return self._done()
+
+    def send(self, text, display=None):
+        self.sent.append(text)
+        return self._done()
+
+    def list_models(self):
+        return self._done(["auto"])
+
+    def stop_reply(self):
+        pass
+
+    def shutdown(self):
+        pass
+
+
+@pytest.fixture
+def edgar_window(qt_app, tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    settings = tmp_path / "Edgar" / "desktop-settings.json"
+    settings.parent.mkdir()
+    # Undocked, so the test never moves real windows.
+    settings.write_text(json.dumps({"docked": False}), encoding="utf-8")
+    from edgar_desktop.app import EdgarWindow
+
+    window = EdgarWindow(brain=FakeBrain())
+    # The test drains events itself.
+    window.event_timer.stop()
+    window.dock_timer.stop()
+    window._drain_events()
+    yield window
+    window.close()
+    window.deleteLater()
+
+
+def test_approval_dialog_greys_out_remember_buttons_and_holds_later_events(edgar_window):
+    import concurrent.futures
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    window = edgar_window
+    answer, handled = concurrent.futures.Future(), []
+    window.events.put(("confirm", "Open supplier website", "Open https://www.mcmaster.com/9083K47/?", (), answer))
+    window.events.put(("call", lambda: handled.append("later event")))
+    window._drain_events()
+    dialog = window._approval
+    assert dialog is not None and dialog.isVisible() and not handled
+    for button in dialog.scope_buttons.values():
+        assert not button.isEnabled()
+        button.click()
+    assert not answer.done()
+    # Enter presses the focused button, which starts on Allow.
+    assert dialog.focusWidget() is dialog.allow_button
+    QTest.keyClick(dialog.focusWidget(), Qt.Key.Key_Return)
+    assert answer.result(0) == ONCE and window._approval is None
+    window._drain_events()
+    assert handled == ["later event"]
+
+    declined = concurrent.futures.Future()
+    window.events.put(("confirm", "Open record", "Open quote Q-7?", (CHAT,), declined))
+    window._drain_events()
+    assert window._approval.scope_buttons[CHAT].isEnabled()
+    QTest.keyClick(window._approval, Qt.Key.Key_Escape)
+    assert declined.result(0) is None and window._approval is None
+
+
+def test_chat_box_sends_on_enter_and_replaces_streamed_text_with_the_formatted_reply(edgar_window):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QFont, QTextDocument
+    from PySide6.QtTest import QTest
+
+    from edgar_desktop.theme import DEFAULT_COLORS
+
+    window = edgar_window
+    assert window.chat_ready
+    QTest.keyClicks(window.entry, "Where is")
+    QTest.keyClick(window.entry, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    QTest.keyClicks(window.entry, "job 1234?")
+    QTest.keyClick(window.entry, Qt.Key.Key_Return)
+    assert window.brain.sent == ["[Edgar is not connected to Open ERP right now.]\n\nWhere is\njob 1234?"]
+    assert window.entry.toPlainText() == "" and window.busy and not window.send_button.isEnabled()
+
+    window.events.put(("delta", "m1", "Job **12"))
+    window.events.put(("delta", "m1", "34** is"))
+    window._drain_events()
+    assert window.transcript.toPlainText().endswith("You\nWhere is\njob 1234?\nEdgar\nJob **1234** is")
+    window.events.put(("message", "m1", "Job **1234** is in `Shipping`."))
+    window.events.put(("idle",))
+    window._drain_events()
+    text = window.transcript.toPlainText()
+    assert text.endswith("Edgar\nJob 1234 is in Shipping.\n") and "**" not in text
+    document = window.transcript.document()
+    last_1234 = document.find("1234", document.characterCount(), QTextDocument.FindFlag.FindBackward)
+    assert last_1234.charFormat().fontWeight() == QFont.Weight.Bold
+    assert not window.busy and window.send_button.isEnabled()
+    # A theme change redraws the same transcript in the new colors.
+    window._apply_colors(DEFAULT_COLORS)
+    assert window.transcript.toPlainText() == text == "".join(part for part, _ in window._segments)
 
 
 def test_timestamp_tool_confirms_read_and_can_open_the_selected_record():
@@ -369,27 +605,38 @@ def test_launch_pairing_is_taken_out_of_the_environment():
     assert take_launch_pairing({"OPEN_ERP_AGENT_ENDPOINT": "http://127.0.0.1:5123"}) is None
 
 
-def test_window_follows_open_erp_light_and_dark_mode(tmp_path, monkeypatch):
-    import json
-    import tkinter as tk
+def test_window_follows_open_erp_light_and_dark_mode(qt_app, tmp_path, monkeypatch):
+    PALETTES = pytest.importorskip("qms_common.theme").PALETTES
+    from PySide6.QtCore import QObject, QSettings
+    from PySide6.QtGui import QPalette
 
     from edgar_desktop.theme import ThemeFollower
-    from qms_common.theme import PALETTES
 
     monkeypatch.setenv("APPDATA", str(tmp_path))
     preferences = tmp_path / "Open ERP" / "preferences.json"
     preferences.parent.mkdir()
     preferences.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
-    root = tk.Tk()
-    try:
-        seen = []
-        follower = ThemeFollower(root, seen.append)
-        assert root.cget("background") == PALETTES["dark"]["bg"] and seen == [PALETTES["dark"]]
-        preferences.write_text(json.dumps({"theme": "light"}), encoding="utf-8")
-        follower.check()
-        assert root.cget("background") == PALETTES["light"]["bg"] and seen[-1] == PALETTES["light"]
-    finally:
-        root.destroy()
+    qt_client = str(tmp_path / "qt-client.ini")
+    open_client = ["tk"]
+    seen = []
+    follower = ThemeFollower(
+        QObject(), seen.append, client=lambda: open_client[0],
+        qt_settings=lambda: QSettings(qt_client, QSettings.Format.IniFormat),
+    )
+
+    def window_color():
+        return qt_app.palette().color(QPalette.ColorRole.Window).name()
+
+    assert seen == [PALETTES["dark"]] and window_color() == PALETTES["dark"]["bg"].lower()
+    assert "@" not in qt_app.styleSheet()
+    preferences.write_text(json.dumps({"theme": "light"}), encoding="utf-8")
+    follower.check()
+    assert seen[-1] == PALETTES["light"] and window_color() == PALETTES["light"]["bg"].lower()
+    # With only the Qt client open, its Appearance setting wins.
+    QSettings(qt_client, QSettings.Format.IniFormat).setValue("appearance/theme", "dark")
+    open_client[0] = "qt"
+    follower.check()
+    assert seen[-1] == PALETTES["dark"] and window_color() == PALETTES["dark"]["bg"].lower()
 
 
 def test_dock_rect_goes_beside_open_erp_or_inside_its_right_edge():
@@ -399,6 +646,9 @@ def test_dock_rect_goes_beside_open_erp_or_inside_its_right_edge():
 
 
 def test_markdown_segments_render_bold_code_bullets_and_links():
+    pytest.importorskip("PySide6")
+    from edgar_desktop.app import markdown_segments
+
     segments = markdown_segments("## Steps\n- Open **Part Builder** and click `Open...`\nSee [guide](http://x)")
     assert ("Steps\n", ("heading",)) in segments
     assert ("• ", ()) in segments

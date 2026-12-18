@@ -1,22 +1,24 @@
 """Start Edgar's desktop window: python -m edgar_desktop"""
 
-import tkinter as tk
-
-from .docking import enable_dpi_awareness
+import sys
 
 
-def main() -> None:
+def main() -> int:
     from .tools import take_launch_pairing
 
     # Take the pairing details before the chat runtime starts so it never inherits them.
     launch_pairing = take_launch_pairing()
-    enable_dpi_awareness()
-    root = tk.Tk()
+    # Qt makes the window per-monitor DPI aware itself, so docking measures physical pixels.
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication(sys.argv[:1])
+    app.setStyle("Fusion")
     from .app import EdgarWindow
 
-    EdgarWindow(root, launch_pairing)
-    root.mainloop()
+    window = EdgarWindow(launch_pairing)
+    window.show()
+    return app.exec()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

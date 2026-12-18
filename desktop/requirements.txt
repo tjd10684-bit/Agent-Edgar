@@ -1,1 +1,2 @@
 microsoft-copilot-sdk==2.0.8
+PySide6>=6.8
