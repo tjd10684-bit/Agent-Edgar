@@ -228,8 +228,39 @@ def test_remembered_approvals_are_limited_by_kind_database_and_website(tmp_path)
     assert not Approvals(path, enabled=True).remembered("open_open_erp_module", SHOW, db)
 
 
-def test_desktop_chat_asks_before_supplier_pages_and_honors_remembered_approvals(tmp_path):
+def test_desktop_chat_checks_copilot_login_but_keeps_in_house_chat_independent(tmp_path, monkeypatch):
     pytest.importorskip("copilot")
+    from unittest.mock import AsyncMock, Mock
+    from edgar_desktop.brain import EdgarBrain
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    copilot = Mock(get_auth_status=AsyncMock(), create_session=AsyncMock(), stop=AsyncMock())
+    copilot.get_auth_status.return_value.is_authenticated = False
+    local = Mock(create_session=AsyncMock(), stop=AsyncMock())
+    local.create_session.return_value = Mock(disconnect=AsyncMock())
+    factory = Mock(side_effect=[copilot, local])
+    monkeypatch.setattr("edgar_desktop.brain.CopilotClient", factory)
+    brain = EdgarBrain(Toolbox(), queue.Queue())
+    try:
+        with pytest.raises(RuntimeError, match="copilot login"):
+            brain.start_chat({"kind": "copilot"}).result(10)
+        copilot.create_session.assert_not_awaited()
+        with pytest.raises(RuntimeError, match="isn't ready"):
+            brain.send("hello").result(10)
+        brain.start_chat({"kind": "openai", "model": "local", "base_url": "http://localhost:11434/v1"}).result(10)
+        assert factory.call_args.kwargs["mode"] == "empty"
+        assert not factory.call_args.kwargs["github"]["use_logged_in_user"]
+        assert not local.create_session.await_args.kwargs["github"]["capi"]["enabled"]
+        local.get_auth_status.assert_not_called()
+    finally:
+        brain.shutdown()
+    copilot.stop.assert_awaited_once()
+    local.stop.assert_awaited_once()
+
+
+def test_desktop_chat_asks_before_supplier_pages_and_honors_remembered_approvals(tmp_path, monkeypatch):
+    pytest.importorskip("copilot")
+    from types import SimpleNamespace
     from copilot.rpc import PermissionDecisionApproveOnce, PermissionDecisionReject
     from copilot.session_events import PermissionRequestCustomTool
     from edgar_desktop.brain import EdgarBrain
@@ -242,6 +273,12 @@ def test_desktop_chat_asks_before_supplier_pages_and_honors_remembered_approvals
             pass
 
     class FakeCopilot:
+        def __init__(self, *, mode):
+            self.mode = mode
+
+        async def get_auth_status(self):
+            return SimpleNamespace(is_authenticated=True)
+
         async def create_session(self, **options):
             self.options = options
             return FakeSession()
@@ -264,8 +301,9 @@ def test_desktop_chat_asks_before_supplier_pages_and_honors_remembered_approvals
             item[4].set_result(self.choices.pop(0))
 
     clicks = Clicks(ONCE, CHAT, None, ONCE)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr("edgar_desktop.brain.CopilotClient", FakeCopilot)
     brain = EdgarBrain(paired_toolbox(), clicks, Approvals(tmp_path / "approvals.json", enabled=True))
-    brain._client = FakeCopilot()
 
     def ask(name, args):
         request = PermissionRequestCustomTool(tool_description="", tool_name=name, args=args)
@@ -273,7 +311,13 @@ def test_desktop_chat_asks_before_supplier_pages_and_honors_remembered_approvals
 
     try:
         brain.start_chat({"kind": "copilot"}).result(10)
-        tools = brain._client.options["tools"]["definitions"]
+        client = brain._clients["copilot"]
+        assert client.mode == "coding-agent"
+        assert Path(client.options["config_directory"]) == tmp_path / "Edgar" / "copilot"
+        assert not client.options["enable_config_discovery"]
+        assert not any(client.options["hooks"].values())
+        tools = client.options["tools"]["definitions"]
+        assert set(client.options["tools"]["available_tools"]) == {f"custom:{spec.name}" for spec in SPECS}
         assert {tool.name for tool in tools if tool.skip_permission} == {"get_open_erp_screen_guide"}
 
         assert isinstance(ask("open_supplier_part_page", {"supplier": "MMC", "supplier_part": "9083K47"}),
@@ -351,6 +395,20 @@ def edgar_window(qt_app, tmp_path, monkeypatch):
     yield window
     window.close()
     window.deleteLater()
+
+
+def test_in_house_settings_only_query_github_when_copilot_selected(edgar_window):
+    from unittest.mock import Mock
+    from edgar_desktop.app import SettingsDialog
+
+    edgar_window.settings["provider"] = "openai"
+    edgar_window.brain.list_models = Mock(wraps=edgar_window.brain.list_models)
+    dialog = SettingsDialog(edgar_window)
+    edgar_window.brain.list_models.assert_not_called()
+    dialog.copilot.setChecked(True)
+    edgar_window._drain_events()
+    edgar_window.brain.list_models.assert_called_once()
+    dialog.reject()
 
 
 def test_approval_dialog_greys_out_remember_buttons_and_holds_later_events(edgar_window):

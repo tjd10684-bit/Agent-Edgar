@@ -93,6 +93,23 @@ No microphone-based test has been completed. Keep voice activation off by
 default if implemented, and never let wake detection itself submit a message
 or approve an Open ERP action.
 
+## Desktop Copilot sign-in
+
+On another computer, run `copilot login` there before starting Edgar. The
+desktop app checks the Copilot account before saying **Ready**. Pairing with
+Open ERP is separate and can succeed even when Copilot isn't signed in.
+
+In `desktop/edgar_desktop/brain.py`, keep the Copilot client's default account
+directory: SDK empty mode disables the Windows credential store, and overriding
+the runtime directory hides the CLI account. Set Edgar's working and config
+directories on the **session** instead. Keep the custom-tool allowlist and
+approval handler for both providers. The in-house client stays in empty mode
+with GitHub sign-in disabled.
+
+Verified that a live Copilot prompt returned `OK` in a temporary chat without
+tools or an ERP connection. Separately checked that switching providers exposed
+only Edgar's 16 tools. A live supplier-page approval is still untested.
+
 ## Built but switched off: remembered approvals for desktop Edgar
 
 Goal: approvals like VS Code chat's, which can be given once, for the session,

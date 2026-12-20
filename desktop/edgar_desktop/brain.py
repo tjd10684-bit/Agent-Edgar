@@ -1,7 +1,7 @@
 """The chat model behind Edgar's desktop window.
 
-Runs the Copilot SDK on a background asyncio thread. The SDK runs in "empty" mode,
-so the model sees only Edgar's tools, with no shell or file access. Events and
+Runs the Copilot SDK on a background asyncio thread. Both providers use an explicit
+allowlist of Edgar's tools, with no shell or file tools. Events and
 confirmation requests go to the window's thread through ``ui_queue``.
 """
 
@@ -37,6 +37,12 @@ def data_directory() -> Path:
     return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Edgar"
 
 
+def chat_directory() -> str:
+    path = data_directory() / "copilot"
+    path.mkdir(parents=True, exist_ok=True)
+    return str(path)
+
+
 def session_options(provider: dict) -> dict:
     """create_session options for the chosen provider: GitHub Copilot or an OpenAI-compatible server."""
     if provider.get("kind") == OPENAI_COMPATIBLE:
@@ -50,7 +56,28 @@ def session_options(provider: dict) -> dict:
             "github": {"capi": {"enabled": False}},
             "inference": {"default_provider": "edgar", "providers": [server]},
         }
-    return {"model": provider.get("model") or "auto"}
+    # The signed-in client needs the CLI's home for account discovery, not for chat storage.
+    # Explicitly opt out of coding features that empty mode normally disables for us.
+    base = chat_directory()
+    return {
+        "model": provider.get("model") or "auto",
+        "config_directory": base,
+        "working_directory": base,
+        "enable_config_discovery": False,
+        "github": {"telemetry_enabled": False},
+        "instructions": {"skip_custom_instructions": True, "on_demand_discovery": False},
+        "hooks": {"enable_repository_hooks": False, "enable_host_hooks": False},
+        "git": {"enable_host_git_operations": False, "coauthor_enabled": False},
+        "skills": {"enabled": False, "included_builtin_skills": []},
+        "agents": {"local_discovery_only": True, "included_builtin_agents": []},
+        "extensions": {"enabled": False},
+        "experiments": {"enable_experimental_mode": False},
+        "mcp": {"servers": {}, "enable_apps": False, "oauth_token_storage": "in-memory"},
+        "state": {
+            "enable_cross_session_store": False, "memory": {"enabled": False},
+            "skip_embedding_retrieval": True, "embedding_cache_storage": "in-memory",
+        },
+    }
 
 
 class EdgarBrain:
@@ -61,7 +88,7 @@ class EdgarBrain:
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, name="edgar-brain", daemon=True)
         self._thread.start()
-        self._client: CopilotClient | None = None
+        self._clients: dict[str, CopilotClient] = {}
         self._session = None
 
     def _submit(self, coroutine) -> concurrent.futures.Future:
@@ -86,26 +113,35 @@ class EdgarBrain:
             pass
         self._loop.call_soon_threadsafe(self._loop.stop)
 
-    async def _ensure_client(self) -> CopilotClient:
-        if self._client is None:
-            base = data_directory() / "copilot"
-            base.mkdir(parents=True, exist_ok=True)
-            client = CopilotClient(mode="empty", runtime=RuntimeConnection.for_default(base_directory=str(base)))
-            await client.start()
-            self._client = client
-        return self._client
+    async def _ensure_client(self, kind: str) -> CopilotClient:
+        if kind not in self._clients:
+            if kind == OPENAI_COMPATIBLE:
+                client = CopilotClient(
+                    mode="empty", runtime=RuntimeConnection.for_default(base_directory=chat_directory()),
+                    github={"use_logged_in_user": False},
+                )
+            elif kind == COPILOT:
+                # Empty mode disables the Windows credential store, even after `copilot login`.
+                client = CopilotClient(mode="coding-agent")
+            else:
+                raise ValueError("Choose GitHub Copilot or an OpenAI-compatible server in Settings.")
+            self._clients[kind] = client
+        client = self._clients[kind]
+        if kind == COPILOT and not (await client.get_auth_status()).is_authenticated:
+            raise RuntimeError("Sign in to GitHub Copilot with `copilot login`, then restart Edgar.")
+        return client
 
     async def _list_models(self) -> list[str]:
-        client = await self._ensure_client()
+        client = await self._ensure_client(COPILOT)
         return [model.id for model in await client.list_models()]
 
     async def _start_chat(self, provider: dict) -> None:
         options = session_options(provider)
-        client = await self._ensure_client()
         if self._session is not None:
             session, self._session = self._session, None
             await session.disconnect()
         self.approvals.new_chat()
+        client = await self._ensure_client(provider.get("kind", COPILOT))
         definitions = load_tool_definitions()
         tools = [
             Tool(
@@ -120,7 +156,10 @@ class EdgarBrain:
         ]
         session = await client.create_session(
             system_message={"mode": "replace", "content": system_prompt()},
-            tools={"definitions": tools, "available_tools": [tool.name for tool in tools]},
+            tools={
+                "definitions": tools, "available_tools": [f"custom:{tool.name}" for tool in tools],
+                "manage_schedule_enabled": False,
+            },
             permissions={"on_request": self._on_permission},
             events={"streaming": True},
             client_name="edgar-desktop",
@@ -142,9 +181,8 @@ class EdgarBrain:
         if self._session is not None:
             session, self._session = self._session, None
             await session.disconnect()
-        if self._client is not None:
-            client, self._client = self._client, None
-            await client.stop()
+        await asyncio.gather(*(client.stop() for client in self._clients.values()))
+        self._clients.clear()
 
     async def _run_tool(self, invocation) -> ToolResult:
         args = invocation.arguments if isinstance(invocation.arguments, dict) else {}

@@ -611,7 +611,8 @@ class SettingsDialog(_Dialog):
         self.model.addItem(settings["model"])
         copilot.addRow("Model", self.model)
         layout.addLayout(copilot)
-        owner.brain.list_models().add_done_callback(self._models_loaded)
+        self.copilot.toggled.connect(self._load_models)
+        self._load_models(self.copilot.isChecked())
         layout.addWidget(self.openai)
         server = QFormLayout()
         server.setContentsMargins(20, 0, 0, 0)
@@ -647,18 +648,21 @@ class SettingsDialog(_Dialog):
         self.label("Saving starts a new chat.", hint=True)
         self.buttons("Save", self.save)
 
-    def _models_loaded(self, future) -> None:
-        # Runs on the chat thread, so hand the update to the window's thread.
-        if future.exception() is None:
-            models = future.result()
-            self.owner.events.put(("call", lambda: self._show_models(models)))
+    def _load_models(self, selected: bool) -> None:
+        if selected:
+            self.owner.brain.list_models().add_done_callback(
+                lambda future: self.owner.events.put(("call", lambda: self._show_models(future)))
+            )
 
-    def _show_models(self, models: list[str]) -> None:
-        if not shiboken6.isValid(self.model):
+    def _show_models(self, future) -> None:
+        if not shiboken6.isValid(self.model) or not self.copilot.isChecked():
+            return
+        if error := future.exception():
+            self.owner._note(f"Couldn't list Copilot models: {error}", "error")
             return
         chosen = self.model.currentText()
         self.model.clear()
-        self.model.addItems(models)
+        self.model.addItems(future.result())
         self.model.setCurrentText(chosen)
 
     def forget_approvals(self) -> None:

@@ -257,6 +257,12 @@ run creates `desktop\.venv` and installs PySide6, the GitHub Copilot SDK and the
 Open ERP Agent SDK from `..\..\Open-ERP-Agent-SDK\python`; set `EDGAR_AGENT_SDK`
 to use another path. Python 3.11 or newer is required.
 
+To use your Copilot subscription, sign in on **each computer** with
+[`copilot login`](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli)
+in a terminal, then start Edgar. Signing in to VS Code alone isn't enough.
+For an in-house model, choose **Settings > OpenAI-compatible server** instead.
+That option doesn't require a GitHub sign-in.
+
 Edgar follows Open ERP's **View > Dark Mode** setting, including changes while
 both windows are running. When only the Qt client is open, he follows its
 setting; otherwise he follows the Tk client's. The launcher installs Open ERP's
@@ -280,8 +286,8 @@ start the desktop window directly and use **Connect** instead.
   kept in memory only, and Edgar disconnects when the window closes.
 - **Settings** chooses the chat model: your signed-in GitHub Copilot account,
   or an OpenAI-compatible server such as Ollama. API keys are not saved.
-- The SDK runs in empty mode, so the model has only Edgar's tools, with no shell
-  or file access. Each Open ERP tool and supplier page asks **Allow** or
+- Both providers get only Edgar's tools, not general shell or file tools.
+  Each Open ERP tool and supplier page asks **Allow** or
   **Don't Allow** first; only the screen guide runs without asking. Buttons to
   remember an approval are shown but switched off (see [HANDOFF.md](HANDOFF.md)).
 - Tool names, descriptions and schemas come from `package.json`, the personality
@@ -291,8 +297,9 @@ start the desktop window directly and use **Connect** instead.
   records, parts and Crystal Ball filters, and listing and opening files in
   record folders. Step edits, Material Planner lines, showing saved quote and
   invoice PDFs in File Explorer and Gmail drafts are still VS Code only.
-- The Copilot runtime keeps chat logs, including tool results, under
-  `%LOCALAPPDATA%\Edgar\copilot`.
+- The Copilot client uses the CLI's account settings but keeps Edgar's chats
+  and tool results under `%LOCALAPPDATA%\Edgar\copilot`, separate from CLI
+  chats. The in-house client runs in empty mode with GitHub sign-in disabled.
 
 ## Live-data snapshots
 
@@ -313,6 +320,10 @@ Choosing an example database switches Edgar back to example-marker validation.
 - If Python is not found, install it and enable its PATH option, then restart VS Code.
 - If the tool is not available, ensure the extension development host is running,
   Copilot Chat is in agent mode, and the tool is enabled in the chat's tools picker.
+- If desktop Edgar connects to Open ERP but asks you to sign in to Copilot,
+  [install Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli)
+  if needed, run `copilot login`, then close and reopen Edgar. **New Chat**
+  alone doesn't restart the Copilot client.
 - If a desktop tool reports an internal error saying Edgar and the Open ERP Agent SDK
   may be out of step, update both repositories and restart Edgar. The launcher
   installs the SDK in editable mode, so updating its folder is enough.
@@ -327,8 +338,8 @@ checks that every bold label in the [guide](guide/) appears in Open ERP's source
 it looks for `..\Open-ERP-DEV` (or `OPEN_ERP_SOURCE`) and is skipped without it.
 The desktop tests also check every call to their stand-in client against the Open ERP
 Agent SDK in `..\Open-ERP-Agent-SDK\python` (or `EDGAR_AGENT_SDK`); without the SDK,
-that check is skipped. The window tests need PySide6 and run offscreen; without it
-they are skipped.
+that check is skipped. Install `desktop\requirements.txt` to include the offscreen
+Qt window tests and the Copilot SDK tests. The tests don't need a GitHub sign-in.
 
 `tests\extension-smoke.js` checks the extension's tools against a stubbed VS Code
 and Agent API. Run it with Node.js (or VS Code's bundled runtime with
